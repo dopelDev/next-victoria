@@ -89,4 +89,12 @@ logger -p local0.info "rsyslog started successfully on $(hostname)"
 
 # Start rsyslog in the foreground to keep the container running
 exec rsyslogd -n &
+
+echo "Waiting for logs to appear..."
+
+while [ -z "$(ls -A $REMOTE_LOG_DIR/*/*.log 2>/dev/null)" ]; do
+  sleep 1
+done
+
+# show at realtime 
 tail -F /var/log/remote/*/*.log
