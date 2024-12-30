@@ -52,4 +52,21 @@ fi
 sed -i 's/^module(load="imklog")/#module(load="imklog")/' /etc/rsyslog.conf
 
 # Start rsyslog in the foreground
-rsyslogd -n
+rsyslogd -n &
+
+echo "Waiting for logs to appear..."
+
+timeout=30
+elapsed=0
+while [ -z "$(ls -A $REMOTE_LOG_DIR/*/*.log 2>/dev/null)" ] && [ $elapsed -lt $timeout ]; do
+  sleep 1
+  elapsed=$((elapsed + 1))
+done
+
+if [ $elapsed -ge $timeout ]; then
+  echo "Timeout waiting for logs. Check rsyslog configuration."
+  exit 1
+fi
+
+exec tail -F /var/log/remote/*/*.log
+
