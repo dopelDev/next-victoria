@@ -88,4 +88,5 @@ echo "Sending test log to verify rsyslog is working..."
 logger -p local0.info "rsyslog started successfully on $(hostname)"
 
 # Start rsyslog in the foreground to keep the container running
-exec rsyslogd -n
+exec rsyslogd -n &
+tail -F /var/log/remote/*/*.log
