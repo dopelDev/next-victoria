@@ -47,8 +47,8 @@ if [[ "$CURRENT_OWNER" == "$EXPECTED_OWNER" && "$CURRENT_GROUP" == "$EXPECTED_GR
 	echo "Permissions and ownership for $REMOTE_LOG_DIR are correct."
 else
 	echo "Incorrect permissions or ownership detected. Fixing..."
-	chown syslog:syslog $REMOTE_LOG_DIR
-	chmod 0755 $REMOTE_LOG_DIR
+	chown syslog:syslog -R $REMOTE_LOG_DIR
+	chmod 0755 -R $REMOTE_LOG_DIR
 
 		# Re-verify
 		CURRENT_OWNER=$(stat -c "%U" $REMOTE_LOG_DIR)
