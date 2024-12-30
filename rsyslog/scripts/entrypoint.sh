@@ -17,7 +17,7 @@ fi
 
 # Create necessary directories for remote logging
 echo "Creating remote log directories..."
-mkdir -p $REMOTE_LOG_DIR/$(hostname)
+mkdir -p $REMOTE_LOG_DIR/"$(hostname)"
 chown -R syslog:syslog $REMOTE_LOG_DIR
 chmod 755 $REMOTE_LOG_DIR
 
@@ -51,26 +51,5 @@ fi
 # Disable imklog to prevent kernel log errors
 sed -i 's/^module(load="imklog")/#module(load="imklog")/' /etc/rsyslog.conf
 
-# Send test log message
-echo "Sending test log to verify rsyslog is working..."
-logger -p local0.info "rsyslog started successfully on $(hostname)"
-
 # Start rsyslog in the foreground
-rsyslogd -n &
-
-echo "Waiting for logs to appear..."
-
-timeout=30
-elapsed=0
-while [ -z "$(ls -A $REMOTE_LOG_DIR/*/*.log 2>/dev/null)" ] && [ $elapsed -lt $timeout ]; do
-  sleep 1
-  elapsed=$((elapsed + 1))
-done
-
-if [ $elapsed -ge $timeout ]; then
-  echo "Timeout waiting for logs. Check rsyslog configuration."
-  exit 1
-fi
-
-exec tail -F /var/log/remote/*/*.log
-
+rsyslogd -n
