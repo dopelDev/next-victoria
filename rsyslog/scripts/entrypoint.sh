@@ -68,5 +68,6 @@ if [ $elapsed -ge $timeout ]; then
   exit 1
 fi
 
-exec tail -F /var/log/remote/*/*.log
+exec tail -F /var/log/remote/*/*.log &
+wait
 
