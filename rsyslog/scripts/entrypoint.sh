@@ -74,5 +74,14 @@ else
 	exit 1
 fi
 
+# Disable imklog to avoid kernel log errors
+if grep -q "^module(load=\"imklog\")" /etc/rsyslog.conf; then
+    echo "Disabling imklog to prevent /proc/kmsg errors..."
+    sed -i 's/^module(load="imklog")/#module(load="imklog")/' /etc/rsyslog.conf
+    echo "imklog disabled."
+else
+    echo "imklog module is already disabled."
+fi
+
 # Start rsyslog in the foreground to keep the container running
 exec rsyslogd -n
