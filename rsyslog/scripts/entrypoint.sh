@@ -83,5 +83,9 @@ else
     echo "imklog module is already disabled."
 fi
 
+# Send test log message
+echo "Sending test log to verify rsyslog is working..."
+logger -p local0.info "rsyslog started successfully on $(hostname)"
+
 # Start rsyslog in the foreground to keep the container running
 exec rsyslogd -n
