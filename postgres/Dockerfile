@@ -13,6 +13,7 @@ COPY ./10-postgreslog.conf /etc/rsyslog.d/10-postgreslog.conf
 
 # Copy scripts to /
 COPY ./scripts/*.sh /
+
 # Change permissions
 RUN chmod +x /entrypoint.sh /init-log.sh
 
