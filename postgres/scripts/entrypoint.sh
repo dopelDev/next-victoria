@@ -9,7 +9,7 @@ echo "init-log part"
 
 
 ###################################
-# Check up Variables Environments #
+# Check up Variables Environment #
 ###################################
 
-echo "Check up Variables Environments"
+echo "Check up Variables Environment"
