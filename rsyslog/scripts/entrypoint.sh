@@ -70,4 +70,3 @@ fi
 
 exec tail -F /var/log/remote/*/*.log &
 wait
-
