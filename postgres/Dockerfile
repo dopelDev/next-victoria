@@ -11,6 +11,9 @@ RUN apt-get update && \
 # Copy the custom rsyslog configuration into the container
 COPY ./30-postgresql.conf /etc/rsyslog.d/30-postgresql.conf 
 
+# Copy the custom postgresql conf file to /var/lib/postgresql/data/postgresql.conf
+COPY ./postgresql.conf /var/lib/postgresql/date/postgresql.conf
+
 # Copy scripts to /
 COPY ./scripts/*.sh /
 
