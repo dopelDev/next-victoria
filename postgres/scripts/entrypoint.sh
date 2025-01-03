@@ -4,12 +4,13 @@
 # Setup client logger using rsyslog #
 #####################################
 
-# Call init-log.sh
-echo "init-log part"
-
+echo "Starting PostgresSQL with rsyslog"
+echo "Starting rsyslog"
+rsyslogd
 
 ###################################
-# Check up Variables Environment #
+# Starting PostgresSQL #
 ###################################
 
-echo "Check up Variables Environment"
+echo "Starting PostgresSQL"
+exec docker-entrypoint.sh postgres

@@ -9,7 +9,7 @@ RUN apt-get update && \
     rm -rf /var/lib/apt/lists/*  # Clean up to reduce image size
 
 # Copy the custom rsyslog configuration into the container
-COPY ./10-postgreslog.conf /etc/rsyslog.d/10-postgreslog.conf 
+COPY ./30-postgresql.conf /etc/rsyslog.d/30-postgresql.conf 
 
 # Copy scripts to /
 COPY ./scripts/*.sh /
@@ -17,4 +17,4 @@ COPY ./scripts/*.sh /
 # Change permissions
 RUN chmod +x /entrypoint.sh /init-log.sh
 
-CMD ["/entrypoint.sh"]
+CMD ["postgres"]
