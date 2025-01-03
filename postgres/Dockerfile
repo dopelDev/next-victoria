@@ -12,7 +12,7 @@ RUN apt-get update && \
 COPY ./30-postgresql.conf /etc/rsyslog.d/30-postgresql.conf 
 
 # Copy the custom postgresql conf file to /var/lib/postgresql/data/postgresql.conf
-COPY ./postgresql.conf /var/lib/postgresql/date/postgresql.conf
+COPY ./postgresql.conf /etc/postgresql/postgresql.conf 
 
 # Copy scripts to /
 COPY ./scripts/*.sh /
@@ -20,4 +20,5 @@ COPY ./scripts/*.sh /
 # Change permissions
 RUN chmod +x /entrypoint.sh /init-log.sh
 
-CMD ["postgres"]
+#CMD ["postgres"]
+ENTRYPOINT ["/entrypoint.sh"]

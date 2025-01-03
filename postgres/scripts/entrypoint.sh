@@ -1,4 +1,5 @@
 #!/usr/bin/bash
+# docker-entrypoint
 
 #####################################
 # Setup client logger using rsyslog #
@@ -13,4 +14,4 @@ rsyslogd
 ###################################
 
 echo "Starting PostgresSQL"
-exec docker-entrypoint.sh postgres
+exec docker-entrypoint.sh postgres -c config_file=/etc/postgresql/postgresql.conf
