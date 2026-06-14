@@ -10,6 +10,7 @@ services:
     volumes:
       - ./nginx/nginx.conf:/etc/nginx/nginx.conf:ro
     networks:
+      - victoria-public
       - victoria-internal
     restart: unless-stopped
 
@@ -51,10 +52,11 @@ services:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      PGDATA: ${POSTGRES_PGDATA}
     depends_on:
       - rsyslog
     volumes:
-      - ./postgres/volumes/data:/var/lib/postgresql/data
+      - ./postgres/volumes/data:/var/lib/postgresql
       - ./postgres/volumes/log:/var/log/postgresql
     networks:
       - victoria-internal
@@ -108,5 +110,6 @@ services:
     restart: unless-stopped
 
 networks:
+  victoria-public:
   victoria-internal:
     internal: true

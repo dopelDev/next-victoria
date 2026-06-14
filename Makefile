@@ -3,8 +3,9 @@ BACKUP_SERVICE ?= backups
 NEXTCLOUD_SERVICE ?= nextcloud
 POSTGRES_SERVICE ?= postgres
 RESTORE_DIR ?= backups/restore
+RESTORE_DB_DUMP ?= $(RESTORE_DIR)/postgres-restore.dump
 
-.PHONY: help config up down restart ps logs build backup backup-db borg-list restore-db restore-data restore-full
+.PHONY: help config up down restart ps logs build backup backup-db borg-list restore-db restore-data restore-full test-project test-project-keep
 
 help:
 	@printf '%s\n' \
@@ -21,7 +22,9 @@ help:
 		'  make borg-list                      List Borg archives' \
 		'  make restore-db ARCHIVE=name CONFIRM=YES' \
 		'  make restore-data ARCHIVE=name CONFIRM=YES' \
-		'  make restore-full ARCHIVE=name CONFIRM=YES'
+		'  make restore-full ARCHIVE=name CONFIRM=YES' \
+		'  make test-project                   Run disposable full-stack E2E tests' \
+		'  make test-project-keep              Run E2E tests and keep temp workspace'
 
 config:
 	$(COMPOSE) config
@@ -64,13 +67,15 @@ restore-db:
 	$(COMPOSE) stop $(NEXTCLOUD_SERVICE) nginx
 	$(COMPOSE) run --rm -v "$$(pwd)/$(RESTORE_DIR):/restore" $(BACKUP_SERVICE) \
 		bash -lc 'rm -rf /restore/* && cd /restore && borg extract "$$BORG_REPO::$(ARCHIVE)"'
+	$(COMPOSE) run --rm -v "$$(pwd)/$(RESTORE_DIR):/restore" $(BACKUP_SERVICE) \
+		bash -lc 'dump="$$(find /restore -name "postgres-*.dump" -print -quit)" && test -n "$$dump" && cp "$$dump" /restore/postgres-restore.dump && chmod 0644 /restore/postgres-restore.dump'
 	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
 		'psql --username="$$POSTGRES_USER" --dbname=template1 -c "DROP DATABASE IF EXISTS \"$$POSTGRES_DB\";"'
 	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
 		'psql --username="$$POSTGRES_USER" --dbname=template1 -c "CREATE DATABASE \"$$POSTGRES_DB\" OWNER \"$$POSTGRES_USER\";"'
 	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
 		'pg_restore --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB"' \
-		< "$$(find "$(RESTORE_DIR)" -name 'postgres-*.dump' -print -quit)"
+		< "$(RESTORE_DB_DUMP)"
 	$(COMPOSE) up -d $(NEXTCLOUD_SERVICE) nginx
 
 restore-data:
@@ -96,6 +101,8 @@ restore-full:
 	$(COMPOSE) stop $(NEXTCLOUD_SERVICE) nginx
 	$(COMPOSE) run --rm -v "$$(pwd)/$(RESTORE_DIR):/restore" $(BACKUP_SERVICE) \
 		bash -lc 'rm -rf /restore/* && cd /restore && borg extract "$$BORG_REPO::$(ARCHIVE)"'
+	$(COMPOSE) run --rm -v "$$(pwd)/$(RESTORE_DIR):/restore" $(BACKUP_SERVICE) \
+		bash -lc 'dump="$$(find /restore -name "postgres-*.dump" -print -quit)" && test -n "$$dump" && cp "$$dump" /restore/postgres-restore.dump && chmod 0644 /restore/postgres-restore.dump'
 	$(COMPOSE) run --rm \
 		-v "$$(pwd)/$(RESTORE_DIR)/source/nextcloud:/restore/source/nextcloud:ro" \
 		-v "$$(pwd)/nextcloud/volumes/html:/target/nextcloud" \
@@ -107,7 +114,13 @@ restore-full:
 		'psql --username="$$POSTGRES_USER" --dbname=template1 -c "CREATE DATABASE \"$$POSTGRES_DB\" OWNER \"$$POSTGRES_USER\";"'
 	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
 		'pg_restore --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB"' \
-		< "$$(find "$(RESTORE_DIR)" -name 'postgres-*.dump' -print -quit)"
+		< "$(RESTORE_DB_DUMP)"
 	$(COMPOSE) up -d $(NEXTCLOUD_SERVICE) nginx
 	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ maintenance:repair
 	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ files:scan --all
+
+test-project:
+	bash scripts/test-project.sh
+
+test-project-keep:
+	KEEP_E2E_WORKDIR=1 E2E_VERBOSE=1 bash scripts/test-project.sh

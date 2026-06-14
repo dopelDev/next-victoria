@@ -28,6 +28,10 @@ if [[ "${1:-}" == "backup-now" ]]; then
     exec /usr/local/bin/backup.sh
 fi
 
+if [[ "${1:-}" == "backup-cron" ]]; then
+    shift
+fi
+
 if [[ "$#" -gt 0 ]]; then
     exec "$@"
 fi
@@ -51,7 +55,6 @@ $BACKUP_CRON root /usr/local/bin/backup.sh >> /var/log/victoria-backups/backup.l
 CRON
 
 chmod 0644 /etc/cron.d/victoria-backup
-crontab /etc/cron.d/victoria-backup
 
 echo "Starting backup cron with schedule: $BACKUP_CRON ($BACKUP_TZ)"
 exec cron -f

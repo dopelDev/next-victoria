@@ -1,4 +1,4 @@
-FROM debian:stable-slim
+FROM postgres:bookworm
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -6,7 +6,6 @@ RUN apt-get update && \
         borgbackup \
         ca-certificates \
         cron \
-        postgresql-client \
         rsync \
         tzdata && \
     rm -rf /var/lib/apt/lists/*
@@ -16,3 +15,4 @@ COPY ./scripts/*.sh /usr/local/bin/
 RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/backup.sh
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
+CMD ["backup-cron"]
