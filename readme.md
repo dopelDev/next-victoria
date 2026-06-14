@@ -1,5 +1,8 @@
 # Victoria Nextcloud
 
+[![GitHub E2E](https://github.com/dopelDev/next-victoria/actions/workflows/e2e.yml/badge.svg?branch=main)](https://github.com/dopelDev/next-victoria/actions/workflows/e2e.yml)
+[![Gitea E2E](https://gitea.dopeldev.com/Madre/victoria/actions/workflows/e2e.yml/badge.svg?branch=main)](https://gitea.dopeldev.com/Madre/victoria/actions)
+
 Victoria is a Docker Compose stack for running Nextcloud with PostgreSQL,
 Redis, centralized rsyslog logging, and an Nginx public entrypoint.
 
@@ -372,11 +375,16 @@ The repository includes equivalent GitHub Actions and Gitea Actions workflows:
 Both run `make test-project` on pushes to `main`, pull requests to `main`, tags
 matching `v*`, and manual workflow dispatch.
 
+The backup process is covered by the E2E flow and passes in both GitHub Actions
+and Gitea Actions. The workflow validates manual Borg backups, cron-created
+backups, PostgreSQL dump restore, Nextcloud data restore, and final restored
+data checks.
+
 CI runners must provide Docker and Docker Compose. Use a dedicated development
 or CI runner, not a production deployment host.
 
 ## Current State
 
-- Maturity: alpha.
-- Backup and restore commands exist, but should be tested against a disposable
-  stack before relying on them for production recovery.
+- Maturity: beta.
+- Backup and restore commands are covered by disposable E2E validation in
+  GitHub Actions and Gitea Actions.

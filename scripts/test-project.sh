@@ -373,6 +373,7 @@ run_manual_backup() {
     log "Running manual backup"
 
     compose stop backups >/dev/null
+    compose run --rm backups bash -lc 'borg break-lock "$BORG_REPO"' >/dev/null 2>&1 || true
     run make backup
     compose up -d backups >/dev/null
 
