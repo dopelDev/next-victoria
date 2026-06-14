@@ -13,6 +13,7 @@ E2E_CRON_WAIT_SECONDS="${E2E_CRON_WAIT_SECONDS:-240}"
 WORKDIR=""
 PROJECT_NAME=""
 NGINX_PORT=""
+NGINX_HTTPS_PORT=""
 BASE_ARCHIVE=""
 
 log() {
@@ -86,6 +87,9 @@ preflight() {
     [[ -f "$REPO_ROOT/Makefile" ]] || die "Makefile not found"
     [[ -f "$REPO_ROOT/backups/scripts/backup.sh" ]] || die "backup script not found"
     [[ -f "$REPO_ROOT/nginx/nginx.conf" ]] || die "nginx config not found"
+    [[ -f "$REPO_ROOT/nginx/nginx-https.conf" ]] || die "nginx https config not found"
+    [[ -f "$REPO_ROOT/nginx/scripts/entrypoint.sh" ]] || die "nginx entrypoint not found"
+    [[ -f "$REPO_ROOT/nextcloud/hooks/before-starting/10-victoria-config.sh" ]] || die "nextcloud config hook not found"
 }
 
 port_in_use() {
@@ -102,14 +106,17 @@ port_in_use() {
 choose_port() {
     if [[ -n "$E2E_NGINX_PORT" ]]; then
         NGINX_PORT="$E2E_NGINX_PORT"
+        NGINX_HTTPS_PORT="${E2E_NGINX_HTTPS_PORT:-$((NGINX_PORT + 1))}"
         return
     fi
 
-    local port
+    local port https_port
     for _ in $(seq 1 50); do
         port="$((18080 + RANDOM % 20000))"
-        if ! port_in_use "$port"; then
+        https_port="$((port + 1))"
+        if ! port_in_use "$port" && ! port_in_use "$https_port"; then
             NGINX_PORT="$port"
+            NGINX_HTTPS_PORT="$https_port"
             return
         fi
     done
@@ -145,6 +152,9 @@ write_env() {
 COMPOSE_PROJECT_NAME=$PROJECT_NAME
 
 NGINX_PORT=$NGINX_PORT
+NGINX_HTTPS_PORT=$NGINX_HTTPS_PORT
+NGINX_ENABLE_HTTPS=false
+NGINX_HSTS_MAX_AGE=15552000
 
 NEXTCLOUD_HOSTNAME=localhost
 NEXTCLOUD_ADMIN_USER=e2e_admin
@@ -152,6 +162,25 @@ NEXTCLOUD_ADMIN_PASSWORD=e2e-admin-password
 NEXTCLOUD_TRUSTED_DOMAINS=localhost
 NEXTCLOUD_TRUSTED_PROXIES=172.16.0.0/12
 NEXTCLOUD_OVERWRITE_PROTOCOL=http
+NEXTCLOUD_OVERWRITE_HOST=localhost:$NGINX_PORT
+NEXTCLOUD_OVERWRITE_CLI_URL=http://localhost:$NGINX_PORT
+NEXTCLOUD_DEFAULT_LANGUAGE=es
+NEXTCLOUD_DEFAULT_LOCALE=es_PE
+NEXTCLOUD_DEFAULT_PHONE_REGION=PE
+NEXTCLOUD_DEFAULT_TIMEZONE=America/Lima
+NEXTCLOUD_MAINTENANCE_WINDOW_START=7
+
+SMTP_HOST=localhost
+SMTP_SECURE=tls
+SMTP_PORT=587
+SMTP_AUTHTYPE=LOGIN
+SMTP_NAME=e2e@example.com
+SMTP_PASSWORD=e2e-smtp-password
+MAIL_FROM_ADDRESS=nextcloud
+MAIL_DOMAIN=localhost
+
+CERTBOT_EMAIL=e2e@example.com
+CERTBOT_STAGING=1
 
 POSTGRES_DB=nextcloud
 POSTGRES_USER=nextcloud
@@ -234,6 +263,19 @@ occ() {
     compose exec -T -u www-data nextcloud php occ "$@"
 }
 
+assert_occ_config() {
+    local expected="$1"
+    shift
+
+    local key="$*"
+    local actual
+
+    actual="$(occ config:system:get "$@")" ||
+        die "Could not read Nextcloud config: $key"
+    [[ "$actual" == "$expected" ]] ||
+        die "Expected Nextcloud config $key=$expected, got: $actual"
+}
+
 create_nextcloud_fixture() {
     log "Creating Nextcloud test users and files"
 
@@ -275,11 +317,21 @@ assert_capabilities() {
         "http://127.0.0.1:${NGINX_PORT}/ocs/v1.php/cloud/capabilities?format=json" \
         | grep -q '"capabilities"'
 
-    [[ "$(occ config:system:get redis host)" == "redis" ]]
-    [[ "$(occ config:system:get redis port)" == "6379" ]]
-    [[ "$(occ config:system:get memcache.locking)" == "\\OC\\Memcache\\Redis" ]]
-    [[ "$(occ config:system:get overwriteprotocol)" == "http" ]]
-    [[ "$(occ config:system:get overwritehost)" == "localhost:${NGINX_PORT}" ]]
+    assert_occ_config "redis" redis host
+    assert_occ_config "6379" redis port
+    assert_occ_config "\\OC\\Memcache\\Redis" memcache.locking
+    assert_occ_config "http" overwriteprotocol
+    assert_occ_config "localhost:${NGINX_PORT}" overwritehost
+    assert_occ_config "es" default_language
+    assert_occ_config "es_PE" default_locale
+    assert_occ_config "PE" default_phone_region
+    assert_occ_config "America/Lima" default_timezone
+    assert_occ_config "7" maintenance_window_start
+    assert_occ_config "localhost" mail_smtphost
+    assert_occ_config "587" mail_smtpport
+    assert_occ_config "tls" mail_smtpsecure
+    assert_occ_config "nextcloud" mail_from_address
+    assert_occ_config "localhost" mail_domain
 
     [[ -n "$(published_ports nginx)" ]] || die "Nginx port is not published"
 
@@ -289,6 +341,32 @@ assert_capabilities() {
             die "Service unexpectedly publishes a host port: $service"
         fi
     done
+
+    assert_network_topology
+}
+
+assert_network_topology() {
+    log "Validating Docker network topology"
+
+    local container_id networks
+
+    container_id="$(compose ps -q nextcloud)"
+    networks="$(docker inspect --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' "$container_id")"
+    if ! grep -qx "${PROJECT_NAME}_victoria-internal" <<<"$networks"; then
+        die "Nextcloud is not attached to ${PROJECT_NAME}_victoria-internal. Networks: ${networks//$'\n'/, }"
+    fi
+    if ! grep -qx "${PROJECT_NAME}_victoria-egress" <<<"$networks"; then
+        die "Nextcloud is not attached to ${PROJECT_NAME}_victoria-egress. Networks: ${networks//$'\n'/, }"
+    fi
+
+    container_id="$(compose ps -q postgres)"
+    networks="$(docker inspect --format '{{range $name, $_ := .NetworkSettings.Networks}}{{println $name}}{{end}}' "$container_id")"
+    if ! grep -qx "${PROJECT_NAME}_victoria-internal" <<<"$networks"; then
+        die "PostgreSQL is not attached to ${PROJECT_NAME}_victoria-internal. Networks: ${networks//$'\n'/, }"
+    fi
+    if grep -qx "${PROJECT_NAME}_victoria-egress" <<<"$networks"; then
+        die "PostgreSQL should not be attached to the egress network"
+    fi
 }
 
 run_manual_backup() {
@@ -388,6 +466,7 @@ main() {
 
     log "Project: $PROJECT_NAME"
     log "Nginx port: $NGINX_PORT"
+    log "Nginx HTTPS port: $NGINX_HTTPS_PORT"
 
     deploy_stack
     create_nextcloud_fixture

@@ -1,0 +1,62 @@
+# Host Nginx reverse proxy for Victoria.
+#
+# This file is meant for the host Nginx, not for the Docker Nginx container.
+# Install it as something like:
+#   /etc/nginx/sites-available/victoria-nextcloud.conf
+#
+# Initial stack .env values before Certbot modifies this host config:
+#   NGINX_PORT=127.0.0.1:8080
+#   NGINX_HTTPS_PORT=127.0.0.1:8443
+#   NGINX_ENABLE_HTTPS=false
+#   NEXTCLOUD_HOSTNAME=cloud.example.com
+#   NEXTCLOUD_OVERWRITE_PROTOCOL=http
+#   NEXTCLOUD_OVERWRITE_HOST=cloud.example.com
+#   NEXTCLOUD_OVERWRITE_CLI_URL=http://cloud.example.com
+#
+# Replace cloud.example.com before enabling this file. After this HTTP config
+# works, run Certbot on the host:
+#   sudo certbot --nginx -d cloud.example.com
+
+upstream victoria_nextcloud {
+    server 127.0.0.1:8080;
+    keepalive 16;
+}
+
+server {
+    listen 80;
+    listen [::]:80;
+    server_name cloud.example.com;
+
+    client_max_body_size 10G;
+    client_body_timeout 3600s;
+    proxy_connect_timeout 60s;
+    proxy_send_timeout 3600s;
+    proxy_read_timeout 3600s;
+    proxy_request_buffering off;
+    proxy_buffering off;
+
+    location = /.well-known/carddav {
+        return 301 $scheme://$host/remote.php/dav;
+    }
+
+    location = /.well-known/caldav {
+        return 301 $scheme://$host/remote.php/dav;
+    }
+
+    location ^~ /.well-known {
+        return 301 $scheme://$host/index.php$uri;
+    }
+
+    location / {
+        proxy_pass http://victoria_nextcloud;
+        proxy_http_version 1.1;
+        proxy_redirect off;
+
+        proxy_set_header Host $host;
+        proxy_set_header X-Real-IP $remote_addr;
+        proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
+        proxy_set_header X-Forwarded-Host $host;
+        proxy_set_header X-Forwarded-Proto $scheme;
+        proxy_set_header X-Forwarded-Port $server_port;
+    }
+}
