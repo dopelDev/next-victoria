@@ -1,4 +1,5 @@
-FROM postgres:bookworm
+ARG POSTGRES_MAJOR=16
+FROM postgres:${POSTGRES_MAJOR}-bookworm
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends \
@@ -6,6 +7,7 @@ RUN apt-get update && \
         borgbackup \
         ca-certificates \
         cron \
+        php-cli \
         rsync \
         tzdata && \
     rm -rf /var/lib/apt/lists/*

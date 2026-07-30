@@ -1,30 +1,27 @@
 services:
   nginx:
     image: nginx:1.27-bookworm
-    env_file:
-      - .env
+    environment:
+      NEXTCLOUD_HOSTNAME: ${NEXTCLOUD_HOSTNAME}
     entrypoint: ["/bin/sh", "/docker-entrypoint-victoria.sh"]
     depends_on:
       - nextcloud
     ports:
       - "${NGINX_PORT}:80"
-      - "${NGINX_HTTPS_PORT:-8443}:443"
     volumes:
       - ./nginx/scripts/entrypoint.sh:/docker-entrypoint-victoria.sh:ro
       - ./nginx/nginx.conf:/etc/nginx/victoria-templates/http.conf.template:ro
-      - ./nginx/nginx-https.conf:/etc/nginx/victoria-templates/https.conf.template:ro
-      - ./nginx/volumes/certbot/conf:/etc/letsencrypt:ro
-      - ./nginx/volumes/certbot/www:/var/www/certbot:ro
     networks:
       - victoria-public
       - victoria-internal
     restart: unless-stopped
 
   nextcloud:
+    image: "${COMPOSE_PROJECT_NAME:-victoria}-nextcloud:${NEXTCLOUD_MAJOR:-34}"
     build:
       context: ./nextcloud
-    env_file:
-      - .env
+      args:
+        NEXTCLOUD_MAJOR: ${NEXTCLOUD_MAJOR:-34}
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
       POSTGRES_USER: ${POSTGRES_USER}
@@ -48,6 +45,11 @@ services:
       SMTP_PASSWORD: ${SMTP_PASSWORD:-}
       MAIL_FROM_ADDRESS: ${MAIL_FROM_ADDRESS:-}
       MAIL_DOMAIN: ${MAIL_DOMAIN:-}
+      NEXTCLOUD_DEFAULT_LANGUAGE: ${NEXTCLOUD_DEFAULT_LANGUAGE:-es}
+      NEXTCLOUD_DEFAULT_LOCALE: ${NEXTCLOUD_DEFAULT_LOCALE:-es_PE}
+      NEXTCLOUD_DEFAULT_PHONE_REGION: ${NEXTCLOUD_DEFAULT_PHONE_REGION:-PE}
+      NEXTCLOUD_DEFAULT_TIMEZONE: ${NEXTCLOUD_DEFAULT_TIMEZONE:-America/Lima}
+      NEXTCLOUD_MAINTENANCE_WINDOW_START: ${NEXTCLOUD_MAINTENANCE_WINDOW_START:-7}
     depends_on:
       - postgres
       - redis
@@ -59,19 +61,22 @@ services:
     restart: unless-stopped
 
   postgres:
+    image: "${COMPOSE_PROJECT_NAME:-victoria}-postgres:${POSTGRES_MAJOR:-16}"
     build:
       context: ./postgres
-    env_file:
-      - .env
+      args:
+        POSTGRES_MAJOR: ${POSTGRES_MAJOR:-16}
     environment:
       POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD}
+      NEXTCLOUD_DB_USER: ${POSTGRES_USER}
+      NEXTCLOUD_DB_PASSWORD: ${POSTGRES_PASSWORD}
       PGDATA: ${POSTGRES_PGDATA}
     depends_on:
       - rsyslog
     volumes:
-      - ./postgres/volumes/data:/var/lib/postgresql
+      - "${POSTGRES_DATA_DIR:-./postgres/volumes/data}:/var/lib/postgresql"
       - ./postgres/volumes/log:/var/log/postgresql
     networks:
       - victoria-internal
@@ -97,13 +102,15 @@ services:
     restart: unless-stopped
 
   backups:
+    image: "${COMPOSE_PROJECT_NAME:-victoria}-backups:pg${BACKUP_POSTGRES_MAJOR:-16}"
     build:
       context: ./backups
-    env_file:
-      - .env
+      args:
+        POSTGRES_MAJOR: ${BACKUP_POSTGRES_MAJOR:-16}
     environment:
       BACKUP_CRON: ${BACKUP_CRON}
       BACKUP_TZ: ${BACKUP_TZ}
+      BACKUP_REQUIRE_MAINTENANCE: ${BACKUP_REQUIRE_MAINTENANCE:-1}
       BORG_REPO: ${BORG_REPO}
       BORG_PASSPHRASE: ${BORG_PASSPHRASE}
       BORG_COMPRESSION: ${BORG_COMPRESSION}
@@ -112,8 +119,8 @@ services:
       BORG_KEEP_MONTHLY: ${BORG_KEEP_MONTHLY}
       POSTGRES_HOST: ${POSTGRES_HOST}
       POSTGRES_DB: ${POSTGRES_DB}
-      POSTGRES_USER: ${POSTGRES_USER}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_USER: ${POSTGRES_ADMIN_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_ADMIN_PASSWORD}
     depends_on:
       - postgres
     volumes:
@@ -123,18 +130,6 @@ services:
     networks:
       - victoria-internal
     restart: unless-stopped
-
-  certbot:
-    image: certbot/certbot:latest
-    env_file:
-      - .env
-    volumes:
-      - ./nginx/volumes/certbot/conf:/etc/letsencrypt
-      - ./nginx/volumes/certbot/www:/var/www/certbot
-    networks:
-      - victoria-egress
-    profiles:
-      - certbot
 
 networks:
   victoria-public:

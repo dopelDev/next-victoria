@@ -4,18 +4,16 @@
 # Install it as something like:
 #   /etc/nginx/sites-available/victoria-nextcloud.conf
 #
-# Initial stack .env values before Certbot modifies this host config:
+# Base-stack .env values for this HTTP-only host proxy:
 #   NGINX_PORT=127.0.0.1:8080
-#   NGINX_HTTPS_PORT=127.0.0.1:8443
-#   NGINX_ENABLE_HTTPS=false
 #   NEXTCLOUD_HOSTNAME=cloud.example.com
 #   NEXTCLOUD_OVERWRITE_PROTOCOL=http
 #   NEXTCLOUD_OVERWRITE_HOST=cloud.example.com
 #   NEXTCLOUD_OVERWRITE_CLI_URL=http://cloud.example.com
 #
-# Replace cloud.example.com before enabling this file. After this HTTP config
-# works, run Certbot on the host:
-#   sudo certbot --nginx -d cloud.example.com
+# Replace cloud.example.com before enabling this file. TLS and certificate
+# automation at the host layer require a separate operator-owned procedure;
+# they are intentionally not prescribed by this example.
 
 upstream victoria_nextcloud {
     server 127.0.0.1:8080;
