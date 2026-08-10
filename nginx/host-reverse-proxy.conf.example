@@ -18,14 +18,14 @@
 #   sudo certbot --nginx -d cloud.example.com
 
 upstream victoria_nextcloud {
-    server 127.0.0.1:8080;
+    server 127.0.0.1:8083;
     keepalive 16;
 }
 
 server {
     listen 80;
     listen [::]:80;
-    server_name cloud.example.com;
+    server_name victoria.dopeldev.sbs;
 
     client_max_body_size 10G;
     client_body_timeout 3600s;
