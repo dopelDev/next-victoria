@@ -36,6 +36,20 @@ expect_failure() {
     fi
 }
 
+expect_status() {
+    local expected="$1"
+    local description="$2"
+    local actual
+    shift 2
+
+    set +e
+    "$@"
+    actual=$?
+    set -e
+    [[ "$actual" == "$expected" ]] || \
+        die "$description returned $actual; expected $expected."
+}
+
 assert_file() {
     [[ -f "$1" ]] || die "Expected preserved file: $1"
 }
@@ -73,6 +87,10 @@ test_make_surface() {
     grep -q 'config-render' <<<"$help_output" || die 'help omits config-render.'
     grep -q 'preflight' <<<"$help_output" || die 'help omits preflight.'
     grep -q 'prepare' <<<"$help_output" || die 'help omits prepare.'
+    grep -q 'backup-status' <<<"$help_output" || die 'help omits backup-status.'
+    grep -q 'backup-list' <<<"$help_output" || die 'help omits backup-list.'
+    grep -q 'backup-info' <<<"$help_output" || die 'help omits backup-info.'
+    grep -q 'backup-check' <<<"$help_output" || die 'help omits backup-check.'
     grep -q 'dev-wipe' <<<"$help_output" || die 'help omits dev-wipe.'
     if grep -Eq 'certbot|test-upgrade-path' <<<"$help_output"; then
         die 'help still exposes TLS or abandoned migration targets.'
@@ -94,6 +112,319 @@ test_make_surface() {
         config-render CONFIRM=SHOW-VICTORIA-SECRETS >/dev/null
     grep -Fxq 'compose --env-file .env config' "$fake_log" || \
         die 'Confirmed config-render did not invoke Compose.'
+
+    : >"$fake_log"
+    PATH="$fake_bin:$PATH" FAKE_DOCKER_LOG="$fake_log" \
+        make --no-print-directory -s -C "$REPO_ROOT" backup-status
+    grep -Fxq 'compose run --rm --no-deps backups backup-status' "$fake_log" || \
+        die 'backup-status did not invoke its Borg status wrapper.'
+
+    : >"$fake_log"
+    PATH="$fake_bin:$PATH" FAKE_DOCKER_LOG="$fake_log" \
+        make --no-print-directory -s -C "$REPO_ROOT" backup-list
+    grep -Fxq 'compose run --rm --no-deps backups borg-list' "$fake_log" || \
+        die 'backup-list did not invoke borg-list.'
+
+    : >"$fake_log"
+    expect_failure 'backup-info without ARCHIVE' \
+        env PATH="$fake_bin:$PATH" FAKE_DOCKER_LOG="$fake_log" \
+        make --no-print-directory -s -C "$REPO_ROOT" backup-info
+    [[ ! -s "$fake_log" ]] || die 'backup-info invoked Docker without ARCHIVE.'
+
+    PATH="$fake_bin:$PATH" FAKE_DOCKER_LOG="$fake_log" \
+        make --no-print-directory -s -C "$REPO_ROOT" \
+        backup-info ARCHIVE=victoria-2026-08-10T03-00-00-0500
+    grep -Fxq \
+        'compose run --rm --no-deps backups borg-info victoria-2026-08-10T03-00-00-0500' \
+        "$fake_log" || die 'backup-info did not invoke borg-info for the selected archive.'
+
+    : >"$fake_log"
+    expect_failure 'backup-info with shell metacharacters' \
+        env PATH="$fake_bin:$PATH" FAKE_DOCKER_LOG="$fake_log" \
+        make --no-print-directory -s -C "$REPO_ROOT" backup-info \
+        'ARCHIVE=victoria-2026-08-10T03-00-00-0500"; false; #'
+    [[ ! -s "$fake_log" ]] || \
+        die 'backup-info invoked Docker before validating the archive on the host.'
+
+    : >"$fake_log"
+    PATH="$fake_bin:$PATH" FAKE_DOCKER_LOG="$fake_log" \
+        make --no-print-directory -s -C "$REPO_ROOT" backup-check
+    grep -Fxq 'compose run --rm --no-deps backups borg-check' "$fake_log" || \
+        die 'backup-check did not invoke borg-check.'
+}
+
+test_retention_guards_and_ceiling() {
+    local fake_bin="$TEST_ROOT/retention-fake-bin"
+    local fake_log="$TEST_ROOT/retention-borg.log"
+    local archive_state="$TEST_ROOT/retention-archives"
+    local backup_work="$TEST_ROOT/backup-work"
+    local status_output="$TEST_ROOT/backup-status.out"
+    local status_error="$TEST_ROOT/backup-status.err"
+    local status_repo="$TEST_ROOT/status-repo"
+    local i day hour
+
+    mkdir -p "$fake_bin"
+    cat >"$fake_bin/borg" <<'FAKE_BORG'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+printf '%s\n' "$*" >>"${FAKE_BORG_LOG:?}"
+case "${1:-}" in
+    create)
+        exit "${FAKE_BORG_CREATE_RC:-0}"
+        ;;
+    prune)
+        exit "${FAKE_BORG_PRUNE_RC:-0}"
+        ;;
+    list)
+        [[ ! -f "${FAKE_BORG_ARCHIVES_FILE:-}" ]] || cat "$FAKE_BORG_ARCHIVES_FILE"
+        exit "${FAKE_BORG_LIST_RC:-0}"
+        ;;
+    delete)
+        delete_rc="${FAKE_BORG_DELETE_RC:-0}"
+        if (( delete_rc <= 1 )); then
+            shift 3
+            for archive in "$@"; do
+                awk -v target="$archive" '$0 != target' "$FAKE_BORG_ARCHIVES_FILE" \
+                    >"$FAKE_BORG_ARCHIVES_FILE.tmp"
+                mv "$FAKE_BORG_ARCHIVES_FILE.tmp" "$FAKE_BORG_ARCHIVES_FILE"
+            done
+        fi
+        exit "$delete_rc"
+        ;;
+    compact)
+        exit "${FAKE_BORG_COMPACT_RC:-0}"
+        ;;
+    info)
+        exit "${FAKE_BORG_INFO_RC:-0}"
+        ;;
+    --version)
+        printf 'borg 1.2.test\n'
+        ;;
+esac
+FAKE_BORG
+    cat >"$fake_bin/pg_dump" <<'FAKE_PG_DUMP'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+for argument in "$@"; do
+    if [[ "$argument" == --file=* ]]; then
+        : >"${argument#--file=}"
+    fi
+done
+FAKE_PG_DUMP
+    chmod 0700 "$fake_bin/borg"
+    chmod 0700 "$fake_bin/pg_dump"
+    : >"$fake_log"
+    printf '%s\n' \
+        victoria-2026-08-06T03-00-00-0500 \
+        victoria-2026-08-07T03-00-00-0500 \
+        victoria-2026-08-08T03-00-00-0500 \
+        victoria-2026-08-09T03-00-00-0500 \
+        victoria-2026-08-10T03-00-00-0500 \
+        >"$archive_state"
+
+    PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" \
+        BORG_REPO=/borgrepo BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=3 \
+        bash "$REPO_ROOT/backups/scripts/retention.sh" >/dev/null
+
+    grep -Fxq \
+        'prune --list --glob-archives victoria-* --keep-within 1d --keep-daily 7 --keep-weekly 4 --keep-monthly 6 /borgrepo' \
+        "$fake_log" || die 'Retention did not pass the recent-all window to borg prune.'
+    grep -Fxq \
+        'delete --stats /borgrepo victoria-2026-08-06T03-00-00-0500 victoria-2026-08-07T03-00-00-0500' \
+        "$fake_log" || die 'Retention did not delete only the oldest archives above the hard ceiling.'
+    grep -Fxq 'compact /borgrepo' "$fake_log" || \
+        die 'Retention did not compact after enforcing the archive ceiling.'
+    [[ "$(wc -l <"$archive_state")" == 3 ]] || \
+        die 'Retention did not leave the configured number of archives.'
+
+    printf '%s\n' \
+        victoria-2026-08-06T03-00-00-0500 \
+        victoria-2026-08-07T03-00-00-0500 \
+        victoria-2026-08-08T03-00-00-0500 \
+        victoria-2026-08-09T03-00-00-0500 \
+        victoria-2026-08-10T03-00-00-0500 \
+        >"$archive_state"
+    : >"$fake_log"
+    expect_status 1 'retention with Borg warnings' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" \
+        FAKE_BORG_PRUNE_RC=1 FAKE_BORG_DELETE_RC=1 \
+        BORG_REPO=/borgrepo BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=3 \
+        bash "$REPO_ROOT/backups/scripts/retention.sh" >/dev/null 2>&1
+    grep -Fxq 'compact /borgrepo' "$fake_log" || \
+        die 'Retention skipped compact after a non-fatal Borg warning.'
+    [[ "$(wc -l <"$archive_state")" == 3 ]] || \
+        die 'Retention skipped the ceiling after a non-fatal Borg warning.'
+
+    : >"$fake_log"
+    expect_status 2 'retention with a fatal Borg list error' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" FAKE_BORG_LIST_RC=2 \
+        BORG_REPO=/borgrepo BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=3 \
+        bash "$REPO_ROOT/backups/scripts/retention.sh" >/dev/null 2>&1
+    grep -Fxq 'compact /borgrepo' "$fake_log" || \
+        die 'Retention did not compact after prune was followed by a fatal list error.'
+
+    : >"$archive_state"
+    for (( i = 0; i < 205; i++ )); do
+        day="$((1 + i / 24))"
+        hour="$((i % 24))"
+        printf 'victoria-2026-07-%02dT%02d-00-00-0500\n' "$day" "$hour" \
+            >>"$archive_state"
+    done
+    : >"$fake_log"
+    PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" \
+        BORG_REPO=/borgrepo BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=3 \
+        bash "$REPO_ROOT/backups/scripts/retention.sh" >/dev/null
+    [[ "$(wc -l <"$archive_state")" == 3 ]] || \
+        die 'Multi-batch retention did not leave the configured ceiling.'
+    [[ "$(grep -c '^delete --stats ' "$fake_log")" == 3 ]] || \
+        die 'Multi-batch retention did not split deletes into bounded calls.'
+
+    : >"$archive_state"
+    for (( i = 0; i < 101; i++ )); do
+        day="$((1 + i / 24))"
+        hour="$((i % 24))"
+        printf 'victoria-2026-06-%02dT%02d-00-00-0500\n' "$day" "$hour" \
+            >>"$archive_state"
+    done
+    printf '%s\n' \
+        'victoria-unexpected-name' \
+        'victoria-2026-12-31T23-59-59-0500' \
+        >>"$archive_state"
+    : >"$fake_log"
+    expect_status 2 'multi-batch retention with a later invalid archive name' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" \
+        BORG_REPO=/borgrepo BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=1 \
+        bash "$REPO_ROOT/backups/scripts/retention.sh" >/dev/null 2>&1
+    ! grep -Fq 'delete --stats ' "$fake_log" || \
+        die 'Retention deleted an early batch before validating every victim.'
+    grep -Fxq 'compact /borgrepo' "$fake_log" || \
+        die 'Retention did not compact after rejecting an unexpected archive name.'
+
+    : >"$fake_log"
+    expect_failure 'retention with a lowercase hour unit' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        BORG_KEEP_WITHIN=24h BORG_MAX_ARCHIVES=64 \
+        bash "$REPO_ROOT/backups/scripts/retention.sh" --validate-only
+    [[ ! -s "$fake_log" ]] || die 'Invalid retention invoked Borg.'
+
+    expect_failure 'retention with a zero archive ceiling' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=0 \
+        bash "$REPO_ROOT/backups/scripts/retention.sh" --validate-only
+    [[ ! -s "$fake_log" ]] || die 'Invalid archive ceiling invoked Borg.'
+
+    expect_failure 'retention with a negative daily value' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=64 BORG_KEEP_DAILY=-1 \
+        bash "$REPO_ROOT/backups/scripts/retention.sh" --validate-only
+    [[ ! -s "$fake_log" ]] || die 'Invalid long-term retention invoked Borg.'
+
+    mkdir -p "$backup_work"
+    : >"$archive_state"
+    : >"$fake_log"
+    expect_status 1 'backup with a non-fatal Borg create warning' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" FAKE_BORG_CREATE_RC=1 \
+        BORG_REPO=/borgrepo BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=64 \
+        BACKUP_WORK_ROOT="$backup_work" BACKUP_TZ=UTC POSTGRES_PASSWORD=test \
+        bash "$REPO_ROOT/backups/scripts/backup.sh" >/dev/null 2>&1
+    grep -Fq 'create --stats ' "$fake_log" || die 'Backup did not invoke borg create.'
+    grep -Fq 'prune --list ' "$fake_log" || \
+        die 'Backup skipped retention after a non-fatal Borg create warning.'
+    grep -Fxq 'compact /borgrepo' "$fake_log" || \
+        die 'Backup skipped compact after a non-fatal Borg create warning.'
+
+    : >"$fake_log"
+    expect_status 2 'backup with a fatal Borg create error' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" FAKE_BORG_CREATE_RC=2 \
+        BORG_REPO=/borgrepo BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=64 \
+        BACKUP_WORK_ROOT="$backup_work" BACKUP_TZ=UTC POSTGRES_PASSWORD=test \
+        bash "$REPO_ROOT/backups/scripts/backup.sh" >/dev/null 2>&1
+    ! grep -Fq 'prune --list ' "$fake_log" || \
+        die 'Backup ran retention after a fatal Borg create error.'
+
+    : >"$fake_log"
+    exec 8>>"$backup_work/.victoria-backup.lock"
+    flock --nonblock 8 || die 'Could not acquire the fixture backup lock.'
+    expect_status 75 'backup while its kernel lock is held' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" \
+        BORG_REPO=/borgrepo BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=64 \
+        BACKUP_WORK_ROOT="$backup_work" BACKUP_TZ=UTC POSTGRES_PASSWORD=test \
+        bash "$REPO_ROOT/backups/scripts/backup.sh" >/dev/null 2>&1
+    flock --unlock 8
+    exec 8>&-
+    [[ ! -s "$fake_log" ]] || die 'Locked backup reached Borg unexpectedly.'
+
+    mkdir -p "$status_repo" "$TEST_ROOT/status-work"
+    : >"$status_repo/config"
+    printf '%s\n' \
+        victoria-2026-08-08T03-00-00-0500 \
+        victoria-2026-08-09T03-00-00-0500 \
+        victoria-2026-08-10T03-00-00-0500 \
+        >"$archive_state"
+    : >"$fake_log"
+    expect_status 1 'backup status at the archive ceiling' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" \
+        BORG_REPO="$status_repo" BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=3 \
+        BACKUP_WORK_ROOT="$TEST_ROOT/status-work" \
+        bash "$REPO_ROOT/backups/scripts/status.sh" \
+        >"$status_output" 2>"$status_error"
+    grep -Fq 'Backup activity: idle' "$status_output" || \
+        die 'Backup status did not report lock activity.'
+    grep -Fq 'Archive count: 3 / 3' "$status_output" || \
+        die 'Backup status did not report archive usage.'
+    grep -Fq 'reached BORG_MAX_ARCHIVES' "$status_error" || \
+        die 'Backup status did not warn at the archive ceiling.'
+
+    exec 8>>"$TEST_ROOT/status-work/.victoria-backup.lock"
+    flock --nonblock 8 || die 'Could not acquire the status fixture lock.'
+    expect_status 0 'backup status while a backup lock is active' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" \
+        BORG_REPO="$status_repo" BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=4 \
+        BACKUP_WORK_ROOT="$TEST_ROOT/status-work" \
+        bash "$REPO_ROOT/backups/scripts/status.sh" \
+        >"$status_output" 2>"$status_error"
+    flock --unlock 8
+    exec 8>&-
+    grep -Fq 'Backup activity: running' "$status_output" || \
+        die 'Backup status did not report an active kernel lock.'
+
+    expect_status 1 'backup status with a Borg list warning' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" FAKE_BORG_LIST_RC=1 \
+        BORG_REPO="$status_repo" BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=4 \
+        BACKUP_WORK_ROOT="$TEST_ROOT/status-work" \
+        bash "$REPO_ROOT/backups/scripts/status.sh" \
+        >"$status_output" 2>"$status_error"
+    grep -Fq 'Archive count: 3 / 4' "$status_output" || \
+        die 'Backup status discarded list output after a Borg warning.'
+
+    expect_status 2 'backup status with a fatal Borg list error' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" FAKE_BORG_LIST_RC=2 \
+        BORG_REPO="$status_repo" BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=4 \
+        BACKUP_WORK_ROOT="$TEST_ROOT/status-work" \
+        bash "$REPO_ROOT/backups/scripts/status.sh" \
+        >"$status_output" 2>"$status_error"
+    ! grep -Fq 'Archive count:' "$status_output" || \
+        die 'Backup status reported a count after a fatal Borg list error.'
+
+    expect_status 2 'backup status with a fatal Borg info error' \
+        env PATH="$fake_bin:$PATH" FAKE_BORG_LOG="$fake_log" \
+        FAKE_BORG_ARCHIVES_FILE="$archive_state" FAKE_BORG_INFO_RC=2 \
+        BORG_REPO="$status_repo" BORG_KEEP_WITHIN=1d BORG_MAX_ARCHIVES=4 \
+        BACKUP_WORK_ROOT="$TEST_ROOT/status-work" \
+        bash "$REPO_ROOT/backups/scripts/status.sh" \
+        >"$status_output" 2>"$status_error"
 }
 
 test_prepare_dirs() {
@@ -251,11 +582,14 @@ test_restore_guards() {
 
 main() {
     command -v make >/dev/null 2>&1 || die 'make is required.'
+    command -v flock >/dev/null 2>&1 || die 'flock is required.'
     command -v realpath >/dev/null 2>&1 || die 'realpath is required.'
 
     bash -n \
         "$REPO_ROOT/backups/scripts/backup.sh" \
         "$REPO_ROOT/backups/scripts/entrypoint.sh" \
+        "$REPO_ROOT/backups/scripts/retention.sh" \
+        "$REPO_ROOT/backups/scripts/status.sh" \
         "$REPO_ROOT/scripts/prepare-dirs.sh" \
         "$REPO_ROOT/scripts/dev-wipe.sh" \
         "$REPO_ROOT/scripts/restore.sh"
@@ -270,6 +604,8 @@ main() {
     test_wipe_guards_and_allowlist
     log 'Testing restore argument guards'
     test_restore_guards
+    log 'Testing Borg retention guards and archive ceiling'
+    test_retention_guards_and_ceiling
     log 'All Make and destructive-operation guard tests passed'
 }
 

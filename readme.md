@@ -144,14 +144,36 @@ and the Nextcloud HTML/data tree. The PostgreSQL client is pinned to the same
 major and patch version as the database runtime.
 
 ```sh
-make backup       # Full Borg archive now
-make backup-db    # Standalone dump under backups/exports/
-make borg-list    # Available Borg archives
+make backup                         # Full Borg archive now
+make backup-db                      # Standalone dump under backups/exports/
+make backup-status                  # Capacity, policy, count, and Borg totals
+make backup-list                    # Available archives (borg-list is an alias)
+make backup-info ARCHIVE=name       # Details and sizes for one archive
+make backup-check                   # Read-only repository/archive consistency check
 ```
 
-Scheduled archives use `BACKUP_CRON` and `BACKUP_TZ`. Store an exported Borg key
-and `BORG_PASSPHRASE` in a second secure location; the encrypted repository is
-not recoverable without them.
+Scheduled archives use `BACKUP_CRON` and `BACKUP_TZ`. `BORG_KEEP_WITHIN=1d`
+keeps every archive created in the most recent 24 hours before the daily,
+weekly, and monthly thinning rules take effect. This protects a manual migration
+snapshot from a later same-day scheduled backup.
+
+`BORG_MAX_ARCHIVES=64` is a hard archive-count ceiling. After normal retention,
+the oldest Victoria archives above that count are deleted in bounded batches and
+the repository is compacted. The ceiling is still applied when Borg completes a
+backup with warnings, and the kernel-backed backup lock is released automatically
+if a container is stopped. The ceiling takes priority over long-term retention
+if a broken schedule creates backups in a loop, so choose a value large enough
+for the intended rollback window and monitor `make backup-status`. Status reports
+active/idle backup state, physical filesystem capacity, Borg deduplicated totals,
+and returns a warning once the archive ceiling is reached.
+
+The archive-count ceiling is not a byte quota: one unusually large backup can
+still consume substantial space. Use a dedicated filesystem or storage quota on
+the VPS for a strict byte limit, and alert on the capacity shown by
+`make backup-status`.
+
+Store an exported Borg key and `BORG_PASSPHRASE` in a second secure location;
+the encrypted repository is not recoverable without them.
 
 For a migration-grade final snapshot, put Nextcloud in maintenance mode before
 `make backup`, stop writes, verify the new archive, and always turn maintenance
@@ -179,6 +201,10 @@ the same finalize command again. The script refuses rollback after that boundary
 rather than combining mismatched database and file snapshots. If the active
 state metadata itself is missing or incomplete, stop and inspect it instead of
 forcing either operation.
+
+Before creating restore state, `restore-full` pauses the scheduled backup and
+checks that the selected archive is readable. A missing archive leaves no active
+restore state; if the scheduler was running, it is started again automatically.
 
 Do not copy a live PostgreSQL data directory between major versions. For real
 data, follow the sequential Nextcloud major-upgrade path and use a separately

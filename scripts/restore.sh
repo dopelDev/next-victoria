@@ -21,6 +21,8 @@ ACTION="${1:-}"
 ARCHIVE="${ARCHIVE:-}"
 CONFIRM="${CONFIRM:-}"
 lock_acquired=0
+resume_backups_on_pre_state_failure=0
+active_state_created=0
 
 operation_id=''
 status=''
@@ -44,6 +46,13 @@ die() {
 
 cleanup() {
     local exit_code=$?
+
+    if (( exit_code != 0 && resume_backups_on_pre_state_failure && ! active_state_created )); then
+        log 'Restarting the backup scheduler after a pre-restore failure'
+        if ! compose up -d --wait --wait-timeout "$RESTORE_HEALTH_TIMEOUT" backups; then
+            printf '[restore] ERROR: Backup scheduler could not be restarted automatically.\n' >&2
+        fi
+    fi
 
     if (( lock_acquired )); then
         rm -f -- "$LOCK_DIR/owner"
@@ -136,6 +145,24 @@ discover_services() {
     for service in postgres nextcloud backups; do
         [[ -n "${SERVICES[$service]:-}" ]] || die "Required Compose service is missing: $service"
     done
+}
+
+pause_backup_scheduler() {
+    if compose exec -T backups true >/dev/null 2>&1; then
+        resume_backups_on_pre_state_failure=1
+    fi
+    compose stop backups
+}
+
+verify_archive_available() {
+    if ! compose run --rm -T --no-deps \
+        --entrypoint /bin/bash \
+        -e "RESTORE_ARCHIVE=$ARCHIVE" \
+        backups -Eeuo pipefail -c \
+        'borg info "$BORG_REPO::$RESTORE_ARCHIVE" >/dev/null' \
+        >/dev/null 2>&1; then
+        die "Borg archive is unavailable or unreadable: $ARCHIVE"
+    fi
 }
 
 service_exists() {
@@ -401,6 +428,7 @@ prepare_restore_paths() {
 
     mkdir -m 0700 "$work_dir" "$html_stage"
     mkdir -m 0700 "$ACTIVE_STATE"
+    active_state_created=1
     state_write archive "$ARCHIVE"
     state_write operation-id "$operation_id"
     state_write database-live "$db_live"
@@ -582,10 +610,11 @@ run_full() {
     compose up -d postgres
     wait_for_postgres
     read_database_metadata
-    prepare_restore_paths
 
     log "Preparing archive $ARCHIVE without changing the live database or HTML tree"
-    compose stop backups
+    pause_backup_scheduler
+    verify_archive_available
+    prepare_restore_paths
     extract_archive
     restore_database_dump
     state_status PREPARED

@@ -52,6 +52,25 @@ read_env() {
     printf '%s' "$output"
 }
 
+read_env_optional() {
+    local key="$1"
+    local output
+
+    if ! output="$(awk -v wanted="$key" '
+        index($0, wanted "=") == 1 {
+            count++
+            value = substr($0, length(wanted) + 2)
+        }
+        END {
+            if (count > 1) exit 2
+            if (count == 1) print value
+        }
+    ' "$ENV_FILE")"; then
+        die "Expected at most one $key entry in $ENV_FILE"
+    fi
+    printf '%s' "$output"
+}
+
 require_exact_line() {
     local file="$1"
     local line="$2"
@@ -118,6 +137,8 @@ validate_files_and_pins() {
     require_exact_line "$REPO_ROOT/postgres/Dockerfile" 'FROM postgres:18.4-bookworm'
     require_exact_line "$REPO_ROOT/backups/Dockerfile" 'FROM postgres:18.4-bookworm'
     require_exact_line "$REPO_ROOT/rsyslog/Dockerfile" 'FROM debian:13.6-slim'
+    require_exact_line "$REPO_ROOT/.env.example" 'BORG_KEEP_WITHIN=1d'
+    require_exact_line "$REPO_ROOT/.env.example" 'BORG_MAX_ARCHIVES=64'
     grep -Fq 'image: nginx:1.30.4-trixie' "$REPO_ROOT/docker-compose.yml" || \
         die 'Nginx image is not pinned to 1.30.4-trixie.'
     grep -Fq 'image: redis:7.4.10-bookworm' "$REPO_ROOT/docker-compose.yml" || \
@@ -232,6 +253,31 @@ validate_environment() {
         die 'PostgreSQL administrator and application passwords must differ.'
     [[ "$(read_env BORG_REPO)" == '/borgrepo' ]] || \
         die 'BORG_REPO must match the mounted /borgrepo path.'
+
+    value="$(read_env_optional BORG_KEEP_WITHIN)"
+    value="${value:-1d}"
+    [[ "$value" =~ ^[1-9][0-9]*[Hdwmy]$ ]] || \
+        die 'BORG_KEEP_WITHIN must be a positive Borg interval ending in H, d, w, m, or y.'
+
+    value="$(read_env_optional BORG_MAX_ARCHIVES)"
+    value="${value:-64}"
+    [[ "$value" =~ ^[1-9][0-9]*$ ]] || \
+        die 'BORG_MAX_ARCHIVES must be a positive integer.'
+    (( ${#value} <= 6 && 10#$value <= 100000 )) || \
+        die 'BORG_MAX_ARCHIVES must be between 1 and 100000.'
+
+    for key in BORG_KEEP_DAILY BORG_KEEP_WEEKLY BORG_KEEP_MONTHLY; do
+        value="$(read_env_optional "$key")"
+        case "$key" in
+            BORG_KEEP_DAILY) value="${value:-7}" ;;
+            BORG_KEEP_WEEKLY) value="${value:-4}" ;;
+            BORG_KEEP_MONTHLY) value="${value:-6}" ;;
+        esac
+        [[ "$value" =~ ^(0|[1-9][0-9]*)$ ]] || \
+            die "$key must be a non-negative integer."
+        (( ${#value} <= 6 && 10#$value <= 100000 )) || \
+            die "$key must be between 0 and 100000."
+    done
 
     for key in POSTGRES_DB POSTGRES_ADMIN_DB POSTGRES_ADMIN_USER POSTGRES_APP_USER; do
         value="$(read_env "$key")"

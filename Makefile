@@ -11,7 +11,8 @@ EXPORT_DIR ?= backups/exports
 PREFLIGHT_FLAGS ?=
 
 .PHONY: help config config-render preflight prepare pull build build-refresh up down ps logs versions \
-	backup backup-db borg-list restore-full restore-rollback restore-finalize \
+	backup backup-db backup-status backup-list backup-info backup-check borg-list \
+	restore-full restore-rollback restore-finalize \
 	dev-wipe nginx-reload nextcloud-config-check test-make test-project \
 	test-project-keep
 
@@ -32,7 +33,10 @@ help: ## Show this help
 		'  make versions                       Show running component versions' \
 		'  make backup                         Run a full Borg backup now' \
 		'  make backup-db                      Export a DB-only dump to backups/exports' \
-		'  make borg-list                      List Borg archives' \
+		'  make backup-status                  Show Borg usage, capacity, policy, and archive count' \
+		'  make backup-list                    List Borg archives (alias: borg-list)' \
+		'  make backup-info ARCHIVE=name       Show details for one Borg archive' \
+		'  make backup-check                   Check Borg repository and archive metadata' \
 		'  make restore-full ARCHIVE=name CONFIRM=RESTORE:name' \
 		'  make restore-rollback ARCHIVE=name CONFIRM=ROLLBACK:name' \
 		'  make restore-finalize ARCHIVE=name CONFIRM=FINALIZE:name' \
@@ -102,8 +106,28 @@ backup-db:
 		trap - EXIT; \
 		printf 'Database export created: %s\n' "$$output"
 
-borg-list:
+backup-status:
+	$(COMPOSE) run --rm --no-deps $(BACKUP_SERVICE) backup-status
+
+backup-list:
 	$(COMPOSE) run --rm --no-deps $(BACKUP_SERVICE) borg-list
+
+borg-list: backup-list
+
+backup-info: export ARCHIVE := $(ARCHIVE)
+backup-info:
+	@test -n "$${ARCHIVE:-}" || { \
+		printf '%s\n' 'ARCHIVE is required. Run make backup-list first.' >&2; \
+		exit 2; \
+	}
+	@[[ "$$ARCHIVE" =~ ^victoria-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}[+-][0-9]{4}$$ ]] || { \
+		printf 'Invalid Victoria archive name: %s\n' "$$ARCHIVE" >&2; \
+		exit 2; \
+	}
+	$(COMPOSE) run --rm --no-deps $(BACKUP_SERVICE) borg-info "$$ARCHIVE"
+
+backup-check:
+	$(COMPOSE) run --rm --no-deps $(BACKUP_SERVICE) borg-check
 
 restore-full restore-rollback restore-finalize: prepare
 restore-full restore-rollback restore-finalize: export ARCHIVE := $(ARCHIVE)

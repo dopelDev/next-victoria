@@ -7,12 +7,13 @@ RUN apt-get update && \
         ca-certificates \
         cron \
         rsync \
+        util-linux \
         tzdata && \
     rm -rf /var/lib/apt/lists/*
 
 COPY ./scripts/*.sh /usr/local/bin/
 
-RUN chmod +x /usr/local/bin/entrypoint.sh /usr/local/bin/backup.sh
+RUN chmod 0755 /usr/local/bin/*.sh
 
 ENTRYPOINT ["/usr/local/bin/entrypoint.sh"]
 CMD ["backup-cron"]

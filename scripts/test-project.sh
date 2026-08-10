@@ -201,6 +201,8 @@ write_env() {
     set_env POSTGRES_APP_PASSWORD 'e2e-postgres-app-password'
     set_env BACKUP_CRON '* * * * *'
     set_env BORG_PASSPHRASE 'e2e-borg-passphrase'
+    set_env BORG_KEEP_WITHIN '1d'
+    set_env BORG_MAX_ARCHIVES '64'
 
     if grep -Eq '^[A-Za-z_][A-Za-z0-9_]*=.*change-me' "$WORKDIR/.env"; then
         die 'Disposable environment still contains a change-me placeholder.'
@@ -401,6 +403,10 @@ assert_capabilities() {
     assert_occ_config "localhost" mail_domain
     [[ "$(compose exec -T backups cat /etc/timezone)" == 'America/Lima' ]] || \
         die 'The backup cron container did not apply BACKUP_TZ.'
+    [[ "$(compose exec -T backups printenv BORG_KEEP_WITHIN)" == '1d' ]] || \
+        die 'The backup container did not apply BORG_KEEP_WITHIN.'
+    [[ "$(compose exec -T backups printenv BORG_MAX_ARCHIVES)" == '64' ]] || \
+        die 'The backup container did not apply BORG_MAX_ARCHIVES.'
 
     mapfile -t nginx_ports < <(published_ports nginx)
     (( ${#nginx_ports[@]} == 1 )) || die "Nginx must publish exactly one host port."
@@ -437,6 +443,36 @@ assert_capabilities() {
         die 'Rsyslog did not persist any forwarded PostgreSQL message.'
 
     assert_network_topology
+}
+
+assert_real_borg_ceiling() {
+    log 'Validating the archive ceiling with a disposable real Borg repository'
+
+    compose run --rm -T --no-deps \
+        -e BORG_REPO=/tmp/victoria-ceiling-repo \
+        -e BORG_MAX_ARCHIVES=3 \
+        backups bash -Eeuo pipefail -c '
+            source_root=/tmp/victoria-ceiling-source
+            mkdir -p "$source_root"
+            borg init --encryption=repokey "$BORG_REPO"
+
+            for day in 06 07 08 09 10; do
+                printf "%s\n" "$day" >"$source_root/value"
+                borg create \
+                    "$BORG_REPO::victoria-2026-08-${day}T03-00-00-0500" \
+                    "$source_root"
+            done
+
+            /usr/local/bin/retention.sh >/dev/null
+            archive_count="$(
+                borg list \
+                    --glob-archives "victoria-*" \
+                    --format "{archive}{NL}" \
+                    "$BORG_REPO" | wc -l
+            )"
+            [[ "$archive_count" == 3 ]]
+            borg info "$BORG_REPO::victoria-2026-08-10T03-00-00-0500" >/dev/null
+        '
 }
 
 assert_runtime_versions_and_roles() {
@@ -553,6 +589,17 @@ assert_network_topology() {
     fi
 }
 
+archive_available() {
+    local archive="$1"
+    compose run --rm -T --no-deps backups borg-info "$archive" >/dev/null 2>&1
+}
+
+assert_archive_available() {
+    local archive="$1"
+    archive_available "$archive" || \
+        die "Expected Borg archive is unavailable or was pruned: $archive"
+}
+
 run_manual_backup() {
     log "Running manual backup"
 
@@ -563,11 +610,25 @@ run_manual_backup() {
 
     BASE_ARCHIVE="$(compose run --rm backups bash -lc 'borg list --short "$BORG_REPO" | sort | tail -n 1')"
     [[ -n "$BASE_ARCHIVE" ]] || die "No Borg archive found after manual backup"
+    assert_archive_available "$BASE_ARCHIVE"
 
     compose run --rm backups bash -lc \
         'borg list "$BORG_REPO::'"$BASE_ARCHIVE"'" | grep -q "postgres-nextcloud.dump"'
     compose run --rm backups bash -lc \
         'borg list "$BORG_REPO::'"$BASE_ARCHIVE"'" | grep -q "source/nextcloud"'
+
+    local status_output
+    status_output="$(make_in_workdir backup-status)"
+    grep -Fq 'Backup activity:' <<<"$status_output" || \
+        die 'make backup-status did not report active/idle state.'
+    grep -Fq 'Archive count:' <<<"$status_output" || \
+        die 'make backup-status did not report the archive count.'
+    grep -Fq 'Physical repository usage:' <<<"$status_output" || \
+        die 'make backup-status did not report physical repository usage.'
+    grep -Fq 'Repository filesystem capacity:' <<<"$status_output" || \
+        die 'make backup-status did not report filesystem capacity.'
+    grep -Fq 'Borg deduplicated repository summary:' <<<"$status_output" || \
+        die 'make backup-status did not report Borg totals.'
 }
 
 wait_for_cron_backup() {
@@ -600,6 +661,8 @@ wait_for_cron_backup() {
     final_archive="$(compose run --rm backups bash -lc 'borg list --short "$BORG_REPO" | sort | tail -n 1')"
     [[ -n "$final_archive" && "$final_archive" != "$initial_archive" ]] ||
         die "Cron completed but latest Borg archive did not change"
+    assert_archive_available "$final_archive"
+    assert_archive_available "$BASE_ARCHIVE"
     compose exec -T backups sh -lc 'test -s /var/log/victoria-backups/backup.log'
 }
 
@@ -630,6 +693,7 @@ assert_mutated_fixture() {
 
 restore_full_and_validate() {
     log "Restoring full archive: $BASE_ARCHIVE"
+    assert_archive_available "$BASE_ARCHIVE"
     run make_in_workdir restore-full \
         ARCHIVE="$BASE_ARCHIVE" \
         CONFIRM="RESTORE:$BASE_ARCHIVE"
@@ -657,6 +721,33 @@ finalize_restore() {
         ARCHIVE="$BASE_ARCHIVE" \
         CONFIRM="FINALIZE:$BASE_ARCHIVE"
     assert_stack_available
+    assert_restore_artifacts_cleaned
+}
+
+assert_missing_archive_is_safe() {
+    local missing_archive='victoria-1900-01-01T00-00-00+0000'
+    local output
+
+    log 'Validating missing-archive restore handling'
+    wait_until 'backup scheduler healthy before missing-archive test' \
+        "$E2E_TIMEOUT" service_healthy backups
+
+    if output="$(
+        make_in_workdir restore-full \
+            ARCHIVE="$missing_archive" \
+            CONFIRM="RESTORE:$missing_archive" 2>&1
+    )"; then
+        die 'restore-full unexpectedly accepted a missing Borg archive.'
+    fi
+    grep -Fq "Borg archive is unavailable or unreadable: $missing_archive" <<<"$output" || \
+        die "Missing-archive restore failed without the expected diagnostic: $output"
+    [[ ! -e "$WORKDIR/backups/restore/active" ]] || \
+        die 'Missing-archive restore left an active recovery state.'
+    [[ ! -e "$WORKDIR/.victoria-operation.lock" ]] || \
+        die 'Missing-archive restore left the operation lock behind.'
+
+    wait_until 'backup scheduler restarted after missing archive' \
+        "$E2E_TIMEOUT" service_healthy backups
     assert_restore_artifacts_cleaned
 }
 
@@ -700,6 +791,7 @@ main() {
     create_nextcloud_fixture
     assert_nextcloud_fixture
     assert_capabilities
+    assert_real_borg_ceiling
     run_manual_backup
     wait_for_cron_backup
     mutate_data_after_backup
@@ -707,6 +799,7 @@ main() {
     rollback_restore_and_validate
     restore_full_and_validate
     finalize_restore
+    assert_missing_archive_is_safe
 
     log "E2E test completed successfully"
 }

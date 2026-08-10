@@ -3,12 +3,13 @@ set -Eeuo pipefail
 
 umask 077
 
+SCRIPT_DIR="$(cd -P "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+readonly SCRIPT_DIR
+
 BACKUP_TZ="${BACKUP_TZ:-UTC}"
 BORG_REPO="${BORG_REPO:-/borgrepo}"
 BORG_COMPRESSION="${BORG_COMPRESSION:-zstd,3}"
-BORG_KEEP_DAILY="${BORG_KEEP_DAILY:-7}"
-BORG_KEEP_WEEKLY="${BORG_KEEP_WEEKLY:-4}"
-BORG_KEEP_MONTHLY="${BORG_KEEP_MONTHLY:-6}"
+BACKUP_WORK_ROOT="${BACKUP_WORK_ROOT:-/work}"
 POSTGRES_HOST="${POSTGRES_HOST:-postgres}"
 POSTGRES_DB="${POSTGRES_DB:-nextcloud}"
 POSTGRES_USER="${POSTGRES_USER:-nextcloud}"
@@ -18,8 +19,15 @@ export BORG_REPO
 export PGPASSWORD="$POSTGRES_PASSWORD"
 export TZ="$BACKUP_TZ"
 
-lock_dir="/work/.victoria-backup.lock"
-lock_acquired=0
+bash "$SCRIPT_DIR/retention.sh" --validate-only
+
+[[ "$BACKUP_WORK_ROOT" == /* && "$BACKUP_WORK_ROOT" != '/' ]] || {
+    printf 'BACKUP_WORK_ROOT must be an absolute path other than /: %s\n' \
+        "$BACKUP_WORK_ROOT" >&2
+    exit 2
+}
+
+lock_file="$BACKUP_WORK_ROOT/.victoria-backup.lock"
 work_dir=""
 
 cleanup() {
@@ -28,24 +36,20 @@ cleanup() {
     if [[ -n "$work_dir" ]]; then
         rm -rf -- "$work_dir"
     fi
-    if (( lock_acquired )); then
-        rmdir -- "$lock_dir" 2>/dev/null || true
-    fi
-
     exit "$exit_code"
 }
 trap cleanup EXIT
 
-mkdir -p /work
-if ! mkdir "$lock_dir" 2>/dev/null; then
-    echo "Another backup is running, or the backup lock is stale: $lock_dir" >&2
+mkdir -p "$BACKUP_WORK_ROOT"
+exec 9>"$lock_file"
+if ! flock --nonblock 9; then
+    echo "Another backup is running: $lock_file" >&2
     exit 75
 fi
-lock_acquired=1
 
 timestamp="$(date +%Y-%m-%dT%H-%M-%S%z)"
 archive="victoria-${timestamp}"
-work_dir="/work/${archive}"
+work_dir="${BACKUP_WORK_ROOT}/${archive}"
 db_dump="${work_dir}/postgres-${POSTGRES_DB}.dump"
 
 mkdir -p "$work_dir"
@@ -59,21 +63,32 @@ pg_dump \
     --format=custom \
     --file="$db_dump"
 
+create_rc=0
 borg create \
     --stats \
     --compression "$BORG_COMPRESSION" \
     "$BORG_REPO::$archive" \
     "$db_dump" \
-    /source/nextcloud
+    /source/nextcloud || create_rc=$?
 
-borg prune \
-    --list \
-    --glob-archives 'victoria-*' \
-    --keep-daily "$BORG_KEEP_DAILY" \
-    --keep-weekly "$BORG_KEEP_WEEKLY" \
-    --keep-monthly "$BORG_KEEP_MONTHLY" \
-    "$BORG_REPO"
+if (( create_rc > 1 )); then
+    printf '[%s] Borg create failed for %s with exit code %s\n' \
+        "$(date --iso-8601=seconds)" "$archive" "$create_rc" >&2
+    exit "$create_rc"
+fi
 
-borg compact "$BORG_REPO"
+retention_rc=0
+bash "$SCRIPT_DIR/retention.sh" || retention_rc=$?
+if (( retention_rc > 1 )); then
+    printf '[%s] Retention failed after creating %s with exit code %s\n' \
+        "$(date --iso-8601=seconds)" "$archive" "$retention_rc" >&2
+    exit "$retention_rc"
+fi
+
+if (( create_rc == 1 || retention_rc == 1 )); then
+    printf '[%s] Backup archive %s completed with warnings; retention was applied\n' \
+        "$(date --iso-8601=seconds)" "$archive" >&2
+    exit 1
+fi
 
 echo "[$(date --iso-8601=seconds)] Backup archive ${archive} completed"

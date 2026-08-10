@@ -117,11 +117,13 @@ For a final application snapshot, even though current data is disposable:
 ```sh
 docker compose exec -u www-data nextcloud php occ maintenance:mode --on
 make backup
-make borg-list
+make backup-list
+make backup-status
 ```
 
 Record the new archive name. If the cutover is aborted, disable maintenance
-mode before returning the old stack to users.
+mode before returning the old stack to users. Confirm the selected snapshot with
+`make backup-info ARCHIVE=<name>` before making destructive changes.
 
 ## Phase 2: verify the release before selecting it
 
@@ -177,12 +179,21 @@ POSTGRES_APP_USER=nextcloud
 POSTGRES_APP_PASSWORD=change-me-different-app-secret
 BORG_REPO=/borgrepo
 BORG_PASSPHRASE=change-me-reuse-existing-borg-secret
+BORG_KEEP_WITHIN=1d
+BORG_MAX_ARCHIVES=64
 ```
 
 Every `change-me` value above is intentionally rejected by `make preflight` and
 must be replaced. Admin and app database roles/passwords must be different.
 Preserve the exact old Borg passphrase if the existing repository must remain
-readable.
+readable. `BORG_KEEP_WITHIN` protects every recent intra-day snapshot, while
+`BORG_MAX_ARCHIVES` is the hard archive-count ceiling if the schedule enters a
+loop. The ceiling can discard older history once reached, so monitor it and size
+it above the required rollback window. It is not a byte quota: configure the Borg
+bind mount on a dedicated filesystem or with a VPS storage quota when a strict
+maximum is required. `make backup-status` reports active/idle state, repository
+usage, filesystem capacity, Borg totals, and warns when the count reaches the
+ceiling.
 
 Validate before deleting application data:
 
@@ -237,7 +248,8 @@ docker compose exec -T nginx nginx -v
 docker compose exec -u www-data nextcloud php occ config:app:get core backgroundjobs_mode
 make nextcloud-config-check
 make backup
-make borg-list
+make backup-list
+make backup-status
 ```
 
 Acceptance criteria:
@@ -248,6 +260,8 @@ Acceptance criteria:
 - configured pins and the running component binaries report the expected
   supported versions;
 - a new Borg archive can be created and listed;
+- Borg archive count remains below `BORG_MAX_ARCHIVES` and repository/filesystem
+  usage is acceptable;
 - no service other than the Compose Nginx publishes a host port.
 
 ### VPS host boundary
