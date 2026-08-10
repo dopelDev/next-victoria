@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+
+umask 077
 
 BACKUP_CRON="${BACKUP_CRON:-0 3 * * *}"
 BACKUP_TZ="${BACKUP_TZ:-UTC}"
@@ -19,13 +21,16 @@ fi
 
 mkdir -p "$BORG_REPO" /work /var/log/victoria-backups
 
-if [[ ! -f "$BORG_REPO/config" ]]; then
-    echo "Initializing Borg repository at $BORG_REPO"
-    borg init --encryption=repokey "$BORG_REPO"
+if [[ "${1:-}" == "backup-now" ]]; then
+    if [[ ! -f "$BORG_REPO/config" ]]; then
+        echo "Initializing Borg repository at $BORG_REPO"
+        borg init --encryption=repokey "$BORG_REPO"
+    fi
+    exec /usr/local/bin/backup.sh
 fi
 
-if [[ "${1:-}" == "backup-now" ]]; then
-    exec /usr/local/bin/backup.sh
+if [[ "${1:-}" == "borg-list" ]]; then
+    exec borg list --short "$BORG_REPO"
 fi
 
 if [[ "${1:-}" == "backup-cron" ]]; then
@@ -36,22 +41,47 @@ if [[ "$#" -gt 0 ]]; then
     exec "$@"
 fi
 
+if [[ ! -f "$BORG_REPO/config" ]]; then
+    echo "Initializing Borg repository at $BORG_REPO"
+    borg init --encryption=repokey "$BORG_REPO"
+fi
+
+read -r -a cron_fields <<<"$BACKUP_CRON"
+if [[ "$BACKUP_CRON" == *$'\n'* ]] || (( ${#cron_fields[@]} != 5 )); then
+    echo "BACKUP_CRON must contain exactly five fields on one line." >&2
+    exit 2
+fi
+for cron_field in "${cron_fields[@]}"; do
+    if [[ ! "$cron_field" =~ ^[[:alnum:]*/?,_-]+$ ]]; then
+        echo "BACKUP_CRON contains an unsafe field: $cron_field" >&2
+        exit 2
+    fi
+done
+
+cron_env=/run/victoria-backup.env
+cron_runner=/usr/local/bin/victoria-backup-cron
+
+: >"$cron_env"
+for variable in \
+    BORG_REPO BORG_PASSPHRASE BACKUP_TZ POSTGRES_HOST POSTGRES_DB \
+    POSTGRES_USER POSTGRES_PASSWORD BORG_COMPRESSION BORG_KEEP_DAILY \
+    BORG_KEEP_WEEKLY BORG_KEEP_MONTHLY; do
+    printf 'export %s=%q\n' "$variable" "${!variable:-}" >>"$cron_env"
+done
+chmod 0600 "$cron_env"
+
+cat >"$cron_runner" <<'RUNNER'
+#!/usr/bin/env bash
+set -Eeuo pipefail
+source /run/victoria-backup.env
+exec /usr/local/bin/backup.sh
+RUNNER
+chmod 0700 "$cron_runner"
+
 cat >/etc/cron.d/victoria-backup <<CRON
 SHELL=/bin/bash
 PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
-BORG_REPO=$BORG_REPO
-BORG_PASSPHRASE=$BORG_PASSPHRASE
-BACKUP_TZ=$BACKUP_TZ
-POSTGRES_HOST=${POSTGRES_HOST:-postgres}
-POSTGRES_DB=${POSTGRES_DB:-nextcloud}
-POSTGRES_USER=${POSTGRES_USER:-nextcloud}
-POSTGRES_PASSWORD=${POSTGRES_PASSWORD:-}
-BORG_COMPRESSION=${BORG_COMPRESSION:-zstd,3}
-BORG_KEEP_DAILY=${BORG_KEEP_DAILY:-7}
-BORG_KEEP_WEEKLY=${BORG_KEEP_WEEKLY:-4}
-BORG_KEEP_MONTHLY=${BORG_KEEP_MONTHLY:-6}
-
-$BACKUP_CRON root /usr/local/bin/backup.sh >> /var/log/victoria-backups/backup.log 2>&1
+${cron_fields[*]} root $cron_runner >> /var/log/victoria-backups/backup.log 2>&1
 CRON
 
 chmod 0644 /etc/cron.d/victoria-backup

@@ -1,2 +1,5 @@
 .env
 */volumes/*
+/backups/exports/
+/backups/restore/
+/.victoria-operation.lock

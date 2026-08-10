@@ -1,46 +1,71 @@
+SHELL := /bin/bash
+.DEFAULT_GOAL := help
+.DELETE_ON_ERROR:
+.NOTPARALLEL:
+
 COMPOSE ?= docker compose
 BACKUP_SERVICE ?= backups
 NEXTCLOUD_SERVICE ?= nextcloud
 POSTGRES_SERVICE ?= postgres
-RESTORE_DIR ?= backups/restore
-RESTORE_DB_DUMP ?= $(RESTORE_DIR)/postgres-restore.dump
+EXPORT_DIR ?= backups/exports
 
-.PHONY: help config up down restart ps logs build backup backup-db borg-list restore-db restore-data restore-full certbot-issue certbot-renew nginx-reload nextcloud-config-check test-project test-project-keep
+.PHONY: help config config-render pull build build-refresh up down ps logs versions \
+	backup backup-db borg-list restore-full restore-rollback restore-finalize \
+	dev-wipe nginx-reload nextcloud-config-check test-make test-project \
+	test-project-keep
 
-help:
+help: ## Show this help
 	@printf '%s\n' \
 		'Victoria commands:' \
-		'  make config                         Render Compose config' \
-		'  make up                             Start the stack' \
+		'  make config                         Validate Compose without printing secrets' \
+		'  make config-render CONFIRM=SHOW-VICTORIA-SECRETS' \
+		'  make pull                           Pull referenced images' \
+		'  make build                          Build local images using the cache' \
+		'  make build-refresh                  Refresh base images and rebuild' \
+		'  make up                             Start or recreate the stack' \
 		'  make down                           Stop and remove stack containers' \
-		'  make restart                        Restart the stack' \
 		'  make ps                             Show stack status' \
 		'  make logs                           Follow stack logs' \
-		'  make build                          Build local images' \
+		'  make versions                       Show running component versions' \
 		'  make backup                         Run a full Borg backup now' \
-		'  make backup-db                      Run a DB-only dump into backups/restore' \
+		'  make backup-db                      Export a DB-only dump to backups/exports' \
 		'  make borg-list                      List Borg archives' \
-		'  make restore-db ARCHIVE=name CONFIRM=YES' \
-		'  make restore-data ARCHIVE=name CONFIRM=YES' \
-		'  make restore-full ARCHIVE=name CONFIRM=YES' \
-		'  make certbot-issue                  Issue the initial HTTP-01 certificate' \
-		'  make certbot-renew                  Renew certificates and reload Nginx' \
-		'  make nginx-reload                   Reload Nginx in place' \
+		'  make restore-full ARCHIVE=name CONFIRM=RESTORE:name' \
+		'  make restore-rollback ARCHIVE=name CONFIRM=ROLLBACK:name' \
+		'  make restore-finalize ARCHIVE=name CONFIRM=FINALIZE:name' \
+		'  make dev-wipe CONFIRM=WIPE-VICTORIA-DEV' \
+		'  make nginx-reload                   Reload only the repository Nginx container' \
 		'  make nextcloud-config-check         Print selected Nextcloud config values' \
+		'  make test-make                      Test Make wrappers and destructive guards' \
 		'  make test-project                   Run disposable full-stack E2E tests' \
 		'  make test-project-keep              Run E2E tests and keep temp workspace'
 
 config:
+	$(COMPOSE) config --quiet
+
+config-render: export CONFIRM := $(CONFIRM)
+config-render:
+	@test "$${CONFIRM:-}" = 'SHOW-VICTORIA-SECRETS' || { \
+		printf '%s\n' 'Refusing to print interpolated secrets. Add CONFIRM=SHOW-VICTORIA-SECRETS.' >&2; \
+		exit 1; \
+	}
+	@printf '%s\n' 'WARNING: resolved Compose output can contain secrets.' >&2
 	$(COMPOSE) config
 
+pull:
+	$(COMPOSE) pull
+
+build:
+	$(COMPOSE) build
+
+build-refresh:
+	$(COMPOSE) build --pull
+
 up:
-	$(COMPOSE) up -d
+	$(COMPOSE) up -d --remove-orphans
 
 down:
-	$(COMPOSE) down
-
-restart:
-	$(COMPOSE) restart
+	$(COMPOSE) down --remove-orphans
 
 ps:
 	$(COMPOSE) ps
@@ -48,99 +73,65 @@ ps:
 logs:
 	$(COMPOSE) logs -f
 
-build:
-	$(COMPOSE) build
+versions:
+	$(COMPOSE) images
+	$(COMPOSE) exec -T $(NEXTCLOUD_SERVICE) php occ status
+	$(COMPOSE) exec -T $(POSTGRES_SERVICE) postgres --version
+	$(COMPOSE) exec -T redis redis-server --version
+	$(COMPOSE) exec -T nginx nginx -v
 
 backup:
 	$(COMPOSE) run --rm $(BACKUP_SERVICE) backup-now
 
 backup-db:
-	@mkdir -p "$(RESTORE_DIR)"
-	$(COMPOSE) exec -T $(POSTGRES_SERVICE) pg_dump \
-		--username="$${POSTGRES_USER}" \
-		--dbname="$${POSTGRES_DB}" \
-		--format=custom > "$(RESTORE_DIR)/postgres-$$(date +%Y-%m-%dT%H-%M-%S%z).dump"
+	@set -Eeuo pipefail; \
+		umask 077; \
+		mkdir -p "$(EXPORT_DIR)"; \
+		output="$(EXPORT_DIR)/postgres-$$(date +%Y-%m-%dT%H-%M-%S%z).dump"; \
+		temporary="$$output.partial"; \
+		trap 'rm -f "$$temporary"' EXIT; \
+		$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -ec \
+			'user="$${POSTGRES_ADMIN_USER:-$$POSTGRES_USER}"; exec pg_dump --username="$$user" --dbname="$$POSTGRES_DB" --format=custom' \
+			> "$$temporary"; \
+		mv "$$temporary" "$$output"; \
+		trap - EXIT; \
+		printf 'Database export created: %s\n' "$$output"
 
 borg-list:
-	$(COMPOSE) run --rm $(BACKUP_SERVICE) bash -lc 'borg list "$$BORG_REPO"'
+	$(COMPOSE) run --rm --no-deps $(BACKUP_SERVICE) borg-list
 
-restore-db:
-	@test -n "$(ARCHIVE)" || (echo 'ARCHIVE is required: make restore-db ARCHIVE=victoria-... CONFIRM=YES' >&2; exit 1)
-	@test "$(CONFIRM)" = "YES" || (echo 'Refusing destructive restore. Add CONFIRM=YES.' >&2; exit 1)
-	@mkdir -p "$(RESTORE_DIR)"
-	$(COMPOSE) stop $(NEXTCLOUD_SERVICE) nginx
-	$(COMPOSE) run --rm -v "$$(pwd)/$(RESTORE_DIR):/restore" $(BACKUP_SERVICE) \
-		bash -lc 'rm -rf /restore/* && cd /restore && borg extract "$$BORG_REPO::$(ARCHIVE)"'
-	$(COMPOSE) run --rm -v "$$(pwd)/$(RESTORE_DIR):/restore" $(BACKUP_SERVICE) \
-		bash -lc 'dump="$$(find /restore -name "postgres-*.dump" -print -quit)" && test -n "$$dump" && cp "$$dump" /restore/postgres-restore.dump && chmod 0644 /restore/postgres-restore.dump'
-	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
-		'psql --username="$$POSTGRES_USER" --dbname=template1 -c "DROP DATABASE IF EXISTS \"$$POSTGRES_DB\";"'
-	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
-		'psql --username="$$POSTGRES_USER" --dbname=template1 -c "CREATE DATABASE \"$$POSTGRES_DB\" OWNER \"$$POSTGRES_USER\";"'
-	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
-		'pg_restore --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB"' \
-		< "$(RESTORE_DB_DUMP)"
-	$(COMPOSE) up -d $(NEXTCLOUD_SERVICE) nginx
-
-restore-data:
-	@test -n "$(ARCHIVE)" || (echo 'ARCHIVE is required: make restore-data ARCHIVE=victoria-... CONFIRM=YES' >&2; exit 1)
-	@test "$(CONFIRM)" = "YES" || (echo 'Refusing destructive restore. Add CONFIRM=YES.' >&2; exit 1)
-	@mkdir -p "$(RESTORE_DIR)"
-	$(COMPOSE) stop $(NEXTCLOUD_SERVICE) nginx
-	$(COMPOSE) run --rm -v "$$(pwd)/$(RESTORE_DIR):/restore" $(BACKUP_SERVICE) \
-		bash -lc 'rm -rf /restore/* && cd /restore && borg extract "$$BORG_REPO::$(ARCHIVE)" source/nextcloud'
-	$(COMPOSE) run --rm \
-		-v "$$(pwd)/$(RESTORE_DIR)/source/nextcloud:/restore/source/nextcloud:ro" \
-		-v "$$(pwd)/nextcloud/volumes/html:/target/nextcloud" \
-		$(BACKUP_SERVICE) \
-		bash -lc 'rsync -Aax --delete /restore/source/nextcloud/ /target/nextcloud/ && chown -R 33:33 /target/nextcloud'
-	$(COMPOSE) up -d $(NEXTCLOUD_SERVICE) nginx
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ maintenance:repair
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ files:scan --all
-
+restore-full restore-rollback restore-finalize: export ARCHIVE := $(ARCHIVE)
+restore-full restore-rollback restore-finalize: export CONFIRM := $(CONFIRM)
+restore-full restore-rollback restore-finalize: export COMPOSE := $(COMPOSE)
 restore-full:
-	@test -n "$(ARCHIVE)" || (echo 'ARCHIVE is required: make restore-full ARCHIVE=victoria-... CONFIRM=YES' >&2; exit 1)
-	@test "$(CONFIRM)" = "YES" || (echo 'Refusing destructive restore. Add CONFIRM=YES.' >&2; exit 1)
-	@mkdir -p "$(RESTORE_DIR)"
-	$(COMPOSE) stop $(NEXTCLOUD_SERVICE) nginx
-	$(COMPOSE) run --rm -v "$$(pwd)/$(RESTORE_DIR):/restore" $(BACKUP_SERVICE) \
-		bash -lc 'rm -rf /restore/* && cd /restore && borg extract "$$BORG_REPO::$(ARCHIVE)"'
-	$(COMPOSE) run --rm -v "$$(pwd)/$(RESTORE_DIR):/restore" $(BACKUP_SERVICE) \
-		bash -lc 'dump="$$(find /restore -name "postgres-*.dump" -print -quit)" && test -n "$$dump" && cp "$$dump" /restore/postgres-restore.dump && chmod 0644 /restore/postgres-restore.dump'
-	$(COMPOSE) run --rm \
-		-v "$$(pwd)/$(RESTORE_DIR)/source/nextcloud:/restore/source/nextcloud:ro" \
-		-v "$$(pwd)/nextcloud/volumes/html:/target/nextcloud" \
-		$(BACKUP_SERVICE) \
-		bash -lc 'rsync -Aax --delete /restore/source/nextcloud/ /target/nextcloud/ && chown -R 33:33 /target/nextcloud'
-	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
-		'psql --username="$$POSTGRES_USER" --dbname=template1 -c "DROP DATABASE IF EXISTS \"$$POSTGRES_DB\";"'
-	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
-		'psql --username="$$POSTGRES_USER" --dbname=template1 -c "CREATE DATABASE \"$$POSTGRES_DB\" OWNER \"$$POSTGRES_USER\";"'
-	$(COMPOSE) exec -T $(POSTGRES_SERVICE) sh -lc \
-		'pg_restore --username="$$POSTGRES_USER" --dbname="$$POSTGRES_DB"' \
-		< "$(RESTORE_DB_DUMP)"
-	$(COMPOSE) up -d $(NEXTCLOUD_SERVICE) nginx
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ maintenance:repair
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ files:scan --all
+	@bash scripts/restore.sh full
 
-certbot-issue:
-	$(COMPOSE) run --rm --entrypoint sh certbot -lc 'test -n "$$CERTBOT_EMAIL" || (echo "CERTBOT_EMAIL is required" >&2; exit 1); test "$$NEXTCLOUD_HOSTNAME" != "localhost" || (echo "NEXTCLOUD_HOSTNAME must be a real public domain for Certbot" >&2; exit 1); staging=""; if [ "$${CERTBOT_STAGING:-0}" = "1" ]; then staging="--staging"; fi; certbot certonly --webroot --webroot-path /var/www/certbot --email "$$CERTBOT_EMAIL" --agree-tos --no-eff-email $$staging -d "$$NEXTCLOUD_HOSTNAME"'
+restore-rollback:
+	@bash scripts/restore.sh rollback
 
-certbot-renew:
-	$(COMPOSE) run --rm --entrypoint sh certbot -lc 'certbot renew --webroot --webroot-path /var/www/certbot'
-	$(MAKE) nginx-reload
+restore-finalize:
+	@bash scripts/restore.sh finalize
+
+dev-wipe: export CONFIRM := $(CONFIRM)
+dev-wipe: export COMPOSE := $(COMPOSE)
+dev-wipe:
+	@bash scripts/dev-wipe.sh
 
 nginx-reload:
+	@printf '%s\n' 'Reloading the repository Nginx container (not the VPS host).' >&2
 	$(COMPOSE) exec nginx nginx -s reload
 
 nextcloud-config-check:
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ config:system:get overwriteprotocol
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ config:system:get overwritehost
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ config:system:get default_language
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ config:system:get default_locale
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ config:system:get default_phone_region
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ config:system:get default_timezone
-	$(COMPOSE) exec -u www-data $(NEXTCLOUD_SERVICE) php occ config:system:get maintenance_window_start
+	@set -Eeuo pipefail; \
+		for key in overwriteprotocol overwritehost default_language default_locale \
+			default_phone_region default_timezone maintenance_window_start; do \
+			printf '%s=' "$$key"; \
+			$(COMPOSE) exec -T -u www-data $(NEXTCLOUD_SERVICE) \
+				php occ config:system:get "$$key" || true; \
+		done
+
+test-make:
+	bash scripts/test-make.sh
 
 test-project:
 	bash scripts/test-project.sh

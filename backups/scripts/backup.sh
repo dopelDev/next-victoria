@@ -1,5 +1,7 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+
+umask 077
 
 BACKUP_TZ="${BACKUP_TZ:-UTC}"
 BORG_REPO="${BORG_REPO:-/borgrepo}"
@@ -16,15 +18,35 @@ export BORG_REPO
 export PGPASSWORD="$POSTGRES_PASSWORD"
 export TZ="$BACKUP_TZ"
 
+lock_dir="/work/.victoria-backup.lock"
+lock_acquired=0
+work_dir=""
+
+cleanup() {
+    local exit_code=$?
+
+    if [[ -n "$work_dir" ]]; then
+        rm -rf -- "$work_dir"
+    fi
+    if (( lock_acquired )); then
+        rmdir -- "$lock_dir" 2>/dev/null || true
+    fi
+
+    exit "$exit_code"
+}
+trap cleanup EXIT
+
+mkdir -p /work
+if ! mkdir "$lock_dir" 2>/dev/null; then
+    echo "Another backup is running, or the backup lock is stale: $lock_dir" >&2
+    exit 75
+fi
+lock_acquired=1
+
 timestamp="$(date +%Y-%m-%dT%H-%M-%S%z)"
 archive="victoria-${timestamp}"
 work_dir="/work/${archive}"
 db_dump="${work_dir}/postgres-${POSTGRES_DB}.dump"
-
-cleanup() {
-    rm -rf "$work_dir"
-}
-trap cleanup EXIT
 
 mkdir -p "$work_dir"
 
