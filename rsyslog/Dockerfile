@@ -1,6 +1,5 @@
-# Use the official Debian stable-slim image as the base
-# This is a minimal version of Debian to keep the image lightweight
-FROM debian:stable-slim
+# Debian 13.6 is the current supported stable point release.
+FROM debian:13.6-slim
 
 # Update the package list and install rsyslog without unnecessary dependencies
 RUN apt-get update && \

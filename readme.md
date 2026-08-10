@@ -3,43 +3,128 @@
 [![GitHub E2E](https://github.com/dopelDev/next-victoria/actions/workflows/e2e.yml/badge.svg?branch=main)](https://github.com/dopelDev/next-victoria/actions/workflows/e2e.yml)
 [![Gitea E2E](https://gitea.dopeldev.com/Madre/victoria/actions/workflows/e2e.yml/badge.svg?branch=main)](https://gitea.dopeldev.com/Madre/victoria/actions)
 
-Victoria is a Docker Compose stack for running Nextcloud with PostgreSQL,
-Redis, centralized rsyslog logging, and an Nginx public entrypoint.
+Victoria is a Docker Compose deployment of Nextcloud for the Victoria VPS. It
+keeps application services isolated, publishes one HTTP endpoint on host
+loopback, and provides tested backup, restore, rollback, and development-wipe
+operations.
 
-## Services
+The supported-stack work in this tree is a candidate for `v0.13`. Do not treat
+that release name as published until the corresponding Git tag exists and its
+CI run has passed.
 
-- `nginx`: public HTTP entrypoint. This is the only service exposed on the host.
-- `nextcloud`: Nextcloud Apache image, reachable only through the internal network.
-- `postgres`: PostgreSQL database with local rsyslog forwarding.
-- `redis`: cache and locking backend for Nextcloud.
-- `rsyslog`: central log receiver for internal services.
-- `certbot`: on-demand certificate helper, enabled only when explicitly run.
+## Architecture and TLS boundary
+
+| Service | Purpose | Host exposure |
+| --- | --- | --- |
+| `nginx` | HTTP reverse proxy inside Compose | `127.0.0.1:8083` only |
+| `nextcloud` | Nextcloud Apache application | None |
+| `nextcloud-cron` | Official five-minute background-job runner | None |
+| `postgres` | PostgreSQL database with separate admin/app roles | None |
+| `redis` | Cache, sessions, and transactional locking | None |
+| `rsyslog` | Central PostgreSQL log receiver | None |
+| `backups` | Borg archives and PostgreSQL dumps | None |
+
+TLS/SSL is deliberately outside this repository's runtime. The Nginx installed
+on the VPS owns ports 80/443, certificates, redirects, and TLS policy. It
+forwards to the Compose Nginx over `127.0.0.1:8083`. There is no Certbot service,
+certificate volume, port 443, or ACME configuration in this Compose project.
+
+The deployment contract is:
+
+```text
+Public URL:       https://victoria.dopeldev.sbs
+VPS upstream:    127.0.0.1:8083
+Compose endpoint: HTTP only
+```
+
+Do not copy the repository's historical host-proxy example over a working VPS
+configuration. The live host configuration and certificates must be preserved.
+See [the VPS deployment runbook](docs/vps-deployment.md).
+
+## Supported versions
+
+The runtime uses exact patch pins:
+
+- Nextcloud `34.0.2-apache`
+- PostgreSQL runtime and backup client `18.4-bookworm`
+- Redis `7.4.10-bookworm`
+- Nginx `1.30.4-trixie`
+- Debian `13.6-slim` as the rsyslog base
+
+Support windows, authoritative sources, and the controlled bump process are in
+[the version policy](docs/version-policy.md).
 
 ## Configuration
 
-- Copy `.env.example` to `.env` and replace all `change-me` values.
-- Set `NGINX_PORT` to the host HTTP port and `NGINX_HTTPS_PORT` to the host
-  HTTPS port. For a public Certbot HTTP-01 deployment these should normally be
-  `80` and `443`.
-- Keep `NEXTCLOUD_OVERWRITE_HOST` and `NEXTCLOUD_OVERWRITE_CLI_URL` aligned
-  with the public URL users will open. If you change `NGINX_PORT` for local
-  development, update these values too.
-- Keep `NGINX_ENABLE_HTTPS=false` for the first deploy. Enable it only after
-  Certbot has written certificates under `nginx/volumes/certbot/conf`.
-- Keep `POSTGRES_PGDATA` on the modern major-versioned layout
-  (`/var/lib/postgresql/18/docker` for current `postgres:bookworm` images).
-  The host directory remains `postgres/volumes/data/`.
-- Keep `.env` private; `.env.example` is safe to commit.
-- Only Nginx publishes host ports. Database, Redis, rsyslog, backups, and
-  Nextcloud do not publish host ports.
-- Nextcloud also joins a non-internal egress network so update checks, app store
-  access, and SMTP delivery can reach the internet. The data services remain on
-  the internal network only.
+Create the private environment file:
 
-## Peru and Spanish Defaults
+```sh
+cp .env.example .env
+chmod 0600 .env
+```
 
-The Nextcloud image runs a Victoria hook before startup that applies these
-system settings from `.env`:
+Replace every `change-me` value. If SMTP is not being used, replace its example
+values with empty assignments instead of retaining placeholders. Never commit
+`.env` or print it into CI logs.
+
+Important invariants:
+
+- Keep `NGINX_BIND_ADDRESS=127.0.0.1` and `NGINX_PORT=8083` on the VPS.
+- Keep the public hostname and overwrite values on
+  `victoria.dopeldev.sbs`/HTTPS.
+- Keep `POSTGRES_PGDATA=/var/lib/postgresql/18/docker`.
+- Use different names and passwords for `POSTGRES_ADMIN_*` and
+  `POSTGRES_APP_*`.
+- Keep `BORG_REPO=/borgrepo` and protect `BORG_PASSPHRASE` separately from the
+  repository.
+- Verify that `NEXTCLOUD_TRUSTED_PROXIES` covers the actual Compose proxy
+  subnet on the deployment host. The example Docker private range is not a
+  substitute for checking a customized Docker network allocation.
+
+`make config` validates Compose without rendering secrets. The intentionally
+guarded `make config-render CONFIRM=SHOW-VICTORIA-SECRETS` can expose resolved
+credentials and should only be used in a private terminal.
+
+## Controlled startup
+
+Run these commands from the repository root:
+
+```sh
+make preflight
+make prepare
+make build-refresh
+make up
+make ps
+make versions
+```
+
+`make prepare` creates host bind-mount roots safely and remains valid after
+containers take ownership of their own data directories. `make up` also invokes
+it automatically.
+
+Check the loopback placement locally on the host:
+
+```sh
+curl --fail --silent --show-error http://127.0.0.1:8083/status.php
+```
+
+Public HTTPS must be checked separately through the existing VPS reverse proxy.
+Useful operations include:
+
+```sh
+make ps
+make logs
+make nextcloud-config-check
+make nginx-reload
+make down
+```
+
+`make nginx-reload` reloads only the Nginx container in this repository. It does
+not touch the VPS host Nginx.
+
+## Peru and Spanish defaults
+
+The startup hook applies these defaults from `.env`:
 
 ```sh
 NEXTCLOUD_DEFAULT_LANGUAGE=es
@@ -49,342 +134,109 @@ NEXTCLOUD_DEFAULT_TIMEZONE=America/Lima
 NEXTCLOUD_MAINTENANCE_WINDOW_START=7
 ```
 
-`NEXTCLOUD_MAINTENANCE_WINDOW_START` is in UTC. `7` means 02:00 in Peru.
-
-Check the active values:
-
-```sh
-make nextcloud-config-check
-```
-
-## SMTP
-
-The official Nextcloud Docker image supports SMTP through environment
-variables. Configure these in `.env`:
-
-```sh
-SMTP_HOST=smtp.example.com
-SMTP_SECURE=tls
-SMTP_PORT=587
-SMTP_AUTHTYPE=LOGIN
-SMTP_NAME=nextcloud@example.com
-SMTP_PASSWORD=change-me-smtp-password
-MAIL_FROM_ADDRESS=nextcloud
-MAIL_DOMAIN=example.com
-```
-
-When SMTP is configured through `.env`, do not also configure SMTP from the
-Nextcloud web UI. The Docker environment values are reapplied by the image.
-
-## Account Registration
-
-Public account requests are handled by the Nextcloud Registration app. Enable
-this only after SMTP is working and HTTPS is active, because the flow depends on
-email delivery and users should not submit account data over plain HTTP.
-
-Install and enable the app:
-
-```sh
-docker compose exec -u www-data nextcloud php occ app:install registration
-docker compose exec -u www-data nextcloud php occ app:enable registration
-```
-
-Check that the app is enabled:
-
-```sh
-docker compose exec -u www-data nextcloud php occ app:list | grep registration
-```
-
-Recommended production policy:
-
-- Require email verification.
-- Require admin approval for new accounts.
-- Restrict allowed email domains if the instance is not fully public.
-- Test outbound SMTP from the Nextcloud administration settings before inviting
-  users.
-
-After enabling the app, configure the registration policy from the Nextcloud
-admin settings. The exact menu label can vary by app version.
-
-## HTTPS with Certbot
-
-The first production deploy should start over HTTP so Certbot can complete the
-HTTP-01 challenge.
-
-1. Point DNS for `NEXTCLOUD_HOSTNAME` to this host.
-2. Set the initial public values in `.env`:
-
-   ```sh
-   NGINX_PORT=80
-   NGINX_HTTPS_PORT=443
-   NGINX_ENABLE_HTTPS=false
-   NEXTCLOUD_HOSTNAME=cloud.example.com
-   NEXTCLOUD_OVERWRITE_PROTOCOL=http
-   NEXTCLOUD_OVERWRITE_HOST=cloud.example.com
-   NEXTCLOUD_OVERWRITE_CLI_URL=http://cloud.example.com
-   CERTBOT_EMAIL=admin@example.com
-   CERTBOT_STAGING=1
-   ```
-
-3. Start the stack:
-
-   ```sh
-   docker compose up -d
-   ```
-
-4. Issue a staging certificate first:
-
-   ```sh
-   make certbot-issue
-   ```
-
-5. If staging succeeds, set `CERTBOT_STAGING=0` and run:
-
-   ```sh
-   make certbot-issue
-   ```
-
-6. Enable HTTPS in `.env`:
-
-   ```sh
-   NGINX_ENABLE_HTTPS=true
-   NEXTCLOUD_OVERWRITE_PROTOCOL=https
-   NEXTCLOUD_OVERWRITE_HOST=cloud.example.com
-   NEXTCLOUD_OVERWRITE_CLI_URL=https://cloud.example.com
-   ```
-
-7. Recreate Nginx:
-
-   ```sh
-   docker compose up -d nginx
-   ```
-
-The HTTPS config adds HSTS with `NGINX_HSTS_MAX_AGE`. Leave HSTS disabled until
-the real certificate and HTTPS access have been verified.
-
-Renew certificates:
-
-```sh
-make certbot-renew
-```
-
-## Host Reverse Proxy
-
-If a host-level Nginx will be the public reverse proxy, start with an HTTP-only
-host config, let host Certbot modify that file, and forward to the stack's
-internal Nginx over loopback.
-
-Use [nginx/host-reverse-proxy.conf.example](nginx/host-reverse-proxy.conf.example)
-as the host Nginx template. It intentionally does not include HTTPS. Copy it to
-the host Nginx configuration and replace `cloud.example.com`.
-
-Initial `.env` values before issuing the certificate:
-
-```sh
-NGINX_PORT=127.0.0.1:8080
-NGINX_HTTPS_PORT=127.0.0.1:8443
-NGINX_ENABLE_HTTPS=false
-NEXTCLOUD_HOSTNAME=cloud.example.com
-NEXTCLOUD_TRUSTED_DOMAINS=cloud.example.com
-NEXTCLOUD_OVERWRITE_PROTOCOL=http
-NEXTCLOUD_OVERWRITE_HOST=cloud.example.com
-NEXTCLOUD_OVERWRITE_CLI_URL=http://cloud.example.com
-```
-
-Enable the host config and validate Nginx:
-
-```sh
-sudo nginx -t
-sudo systemctl reload nginx
-```
-
-After the HTTP site responds, issue the certificate on the host:
-
-```sh
-sudo certbot --nginx -d cloud.example.com
-```
-
-Certbot will add the HTTPS listener, certificate paths, and HTTP-to-HTTPS
-redirects to the host Nginx file.
-
-After Certbot succeeds, update Nextcloud's public URL settings:
-
-```sh
-NEXTCLOUD_OVERWRITE_PROTOCOL=https
-NEXTCLOUD_OVERWRITE_CLI_URL=https://cloud.example.com
-```
-
-Then recreate Nextcloud so the environment-driven config is applied:
-
-```sh
-docker compose up -d nextcloud nginx
-```
-
-Use either the host reverse proxy certificate flow or the in-stack Certbot flow,
-not both for the same hostname.
-
-## Run
-
-```sh
-docker compose up -d
-```
-
-Then open `http://localhost:${NGINX_PORT}` using the value configured in `.env`.
+The maintenance window is expressed in UTC; `7` is 02:00 in Peru. The dedicated
+`nextcloud-cron` service sets Nextcloud's background-job mode to `cron`.
 
 ## Backups
 
-The `backups` service uses BorgBackup for deduplicated archives and `pg_dump`
-for PostgreSQL database dumps.
-
-Its image is based on `postgres:bookworm` so `pg_dump` tracks the same major
-PostgreSQL version as the database service.
-
-Backups run automatically using `BACKUP_CRON` from `.env`.
-
-Run a manual full backup:
+The `backups` service creates Borg archives containing a PostgreSQL custom dump
+and the Nextcloud HTML/data tree. The PostgreSQL client is pinned to the same
+major and patch version as the database runtime.
 
 ```sh
-make backup
+make backup       # Full Borg archive now
+make backup-db    # Standalone dump under backups/exports/
+make borg-list    # Available Borg archives
 ```
 
-List available Borg archives:
+Scheduled archives use `BACKUP_CRON` and `BACKUP_TZ`. Store an exported Borg key
+and `BORG_PASSPHRASE` in a second secure location; the encrypted repository is
+not recoverable without them.
+
+For a migration-grade final snapshot, put Nextcloud in maintenance mode before
+`make backup`, stop writes, verify the new archive, and always turn maintenance
+mode off if the migration is aborted.
+
+## Transactional restore
+
+Full restore stages both the dump and Nextcloud tree before switching them. The
+previous database and HTML tree remain available until the operator explicitly
+finalizes or rolls back.
 
 ```sh
-make borg-list
+make restore-full ARCHIVE=victoria-YYYY-MM-DDTHH-MM-SS-0500 \
+  CONFIRM=RESTORE:victoria-YYYY-MM-DDTHH-MM-SS-0500
+
+# Validate the restored instance, then choose exactly one:
+make restore-finalize ARCHIVE=victoria-YYYY-MM-DDTHH-MM-SS-0500 \
+  CONFIRM=FINALIZE:victoria-YYYY-MM-DDTHH-MM-SS-0500
+make restore-rollback ARCHIVE=victoria-YYYY-MM-DDTHH-MM-SS-0500 \
+  CONFIRM=ROLLBACK:victoria-YYYY-MM-DDTHH-MM-SS-0500
 ```
 
-Create a standalone database dump under `backups/restore/`:
+`finalize` can be retried after one of its recorded `FINALIZING*` states: run
+the same finalize command again. The script refuses rollback after that boundary
+rather than combining mismatched database and file snapshots. If the active
+state metadata itself is missing or incomplete, stop and inspect it instead of
+forcing either operation.
+
+Do not copy a live PostgreSQL data directory between major versions. For real
+data, follow the sequential Nextcloud major-upgrade path and use a separately
+validated PostgreSQL migration. The `v0.13` VPS plan is a fresh installation
+because its current application data is explicitly disposable.
+
+## Development wipe
+
+The guarded wipe is only for the disposable development deployment:
 
 ```sh
-make backup-db
+make dev-wipe CONFIRM=WIPE-VICTORIA-DEV
 ```
 
-Data migration to a new host:
+It empties the allowlisted application data paths while preserving `.env`,
+`.git`, `nginx/`, the Borg repository, `backups/restore/`, and
+`backups/exports/`. Review the command and its target repository before using
+elevated privileges to resolve container-owned files.
 
-1. On the source host, enable maintenance mode and create a final backup:
+## Validation and CI
 
-   ```sh
-   docker compose exec -u www-data nextcloud php occ maintenance:mode --on
-   make backup
-   make borg-list
-   ```
-
-2. Copy the encrypted Borg repository to the new host. Keep ownership and
-   extended attributes:
-
-   ```sh
-   rsync -Aax --numeric-ids backups/volumes/borgrepo/ user@new-host:/path/to/victoria/backups/volumes/borgrepo/
-   ```
-
-3. Copy `.env` to the new host through a secure channel. Keep
-   `BORG_PASSPHRASE` unchanged so the target host can read the Borg repository.
-   Adjust public host values such as `NEXTCLOUD_HOSTNAME`,
-   `NEXTCLOUD_OVERWRITE_HOST`, and proxy ports if the target host differs.
-
-4. On the target host, start the minimum services needed for restore and choose
-   the archive:
-
-   ```sh
-   docker compose up -d rsyslog postgres redis
-   make borg-list
-   ```
-
-5. Restore database and Nextcloud files from the same archive:
-
-   ```sh
-   make restore-full ARCHIVE=victoria-YYYY-MM-DDTHH-MM-SS-0500 CONFIRM=YES
-   ```
-
-6. Start the complete stack and verify the instance:
-
-   ```sh
-   docker compose up -d
-   docker compose exec -u www-data nextcloud php occ status
-   ```
-
-7. After DNS or proxy cutover is verified, disable maintenance mode:
-
-   ```sh
-   docker compose exec -u www-data nextcloud php occ maintenance:mode --off
-   ```
-
-Do not migrate by copying live PostgreSQL volume files between hosts. Use the
-Borg archive and `restore-full` so the database dump and Nextcloud data come
-from the same point in time.
-
-## Restore
-
-Use full restore when recovering Nextcloud. It restores the database and
-Nextcloud files from the same Borg archive.
+Fast lifecycle and guard tests:
 
 ```sh
-make restore-full ARCHIVE=victoria-YYYY-MM-DDTHH-MM-SS-0500 CONFIRM=YES
+make test-make
 ```
 
-Database-only restore:
-
-```sh
-make restore-db ARCHIVE=victoria-YYYY-MM-DDTHH-MM-SS-0500 CONFIRM=YES
-```
-
-Data-only restore:
-
-```sh
-make restore-data ARCHIVE=victoria-YYYY-MM-DDTHH-MM-SS-0500 CONFIRM=YES
-```
-
-Data-only restore can leave files and database records out of sync. Prefer
-`restore-full` unless there is a specific recovery reason.
-
-## Development E2E Tests
-
-The development E2E test creates a disposable copy of this repository under
-`/tmp`, generates a temporary `.env`, builds the stack, creates test users and
-files, validates services, runs backups, waits for cron, restores from Borg, and
-destroys the stack with Docker volumes.
-
-It does not use the real deployment `.env` or project volumes.
-
-Run locally:
+Disposable full-stack E2E:
 
 ```sh
 make test-project
 ```
 
-Keep the temporary workspace for debugging:
+The E2E test copies the repository under `/tmp`, creates isolated credentials
+and a Compose project, builds current base images, checks exact versions and
+health, verifies loopback-only exposure, cron, rsyslog, manual/scheduled Borg
+backups, database/file restore, rollback, finalize, and cleanup. It never uses
+the deployment `.env` or deployment volumes.
 
-```sh
-make test-project-keep
-```
+Useful test controls:
 
-Useful environment variables:
+- `KEEP_E2E_WORKDIR=1`
+- `E2E_VERBOSE=1`
+- `E2E_TIMEOUT=1200`
+- `E2E_NGINX_PORT=18080`
+- `E2E_BACKUP_CRON_WAIT_SECONDS=240`
+- `E2E_NEXTCLOUD_CRON_WAIT_SECONDS=120`
 
-- `KEEP_E2E_WORKDIR=1`: keep the temporary workspace.
-- `E2E_VERBOSE=1`: show more build output.
-- `E2E_TIMEOUT=1200`: increase service readiness timeout.
-- `E2E_NGINX_PORT=18080`: force the public test port.
-- `E2E_CRON_WAIT_SECONDS=240`: adjust cron backup wait time.
+GitHub and Gitea workflow definitions run the fast tests followed by this E2E
+flow. A workflow definition describes the required checks; the result for the
+specific release commit/tag is the source of truth for whether CI passed.
 
-## CI
+## Release and VPS migration
 
-The repository includes equivalent GitHub Actions and Gitea Actions workflows:
+The current VPS baseline is commit
+`b6b0a497dff12f3ffd1ab9ae61fa8e7f23f68005` (`v0.11`). Its rsyslog log-rotation
+and host-proxy placement hotfixes are protected in the new tree.
 
-- `.github/workflows/e2e.yml`
-- `.gitea/workflows/e2e.yml`
-
-Both run `make test-project` on pushes to `main`, pull requests to `main`, tags
-matching `v*`, and manual workflow dispatch.
-
-The backup process is covered by the E2E flow and passes in both GitHub Actions
-and Gitea Actions. The workflow validates manual Borg backups, cron-created
-backups, PostgreSQL dump restore, Nextcloud data restore, and final restored
-data checks.
-
-CI runners must provide Docker and Docker Compose. Use a dedicated development
-or CI runner, not a production deployment host.
-
-## Current State
-
-- Maturity: beta.
-- Backup and restore commands are covered by disposable E2E validation in
-  GitHub Actions and Gitea Actions.
+Use [docs/vps-deployment.md](docs/vps-deployment.md) for the manual,
+backup-first cutover and rollback procedure. No command in this repository
+automates access to or modification of the VPS host.

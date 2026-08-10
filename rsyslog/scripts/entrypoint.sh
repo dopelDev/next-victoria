@@ -1,72 +1,29 @@
-#!/usr/bin/bash
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-echo """
-rsyslog container initialization
-"""
+readonly CONFIG_FILE='/etc/rsyslog.d/10-rsyslogserver.conf'
+readonly REMOTE_LOG_DIR='/var/log/remote'
+readonly SYSLOG_FILE='/var/log/syslog'
 
-CONFIG_FILE="/etc/rsyslog.d/10-rsyslogserver.conf"
-REMOTE_LOG_DIR="/var/log/remote"
-SYSLOG_FILE="/var/log/syslog"
-
-# Create syslog user and group if they don't exist
-if ! id "syslog" &>/dev/null; then
-    echo "Creating syslog user and group..."
-    groupadd -r syslog
-    useradd -r -g syslog -d /nonexistent -s /usr/sbin/nologin syslog
+if ! id syslog >/dev/null 2>&1; then
+    groupadd --system syslog
+    useradd --system --gid syslog --home-dir /nonexistent --shell /usr/sbin/nologin syslog
 fi
 
-# Create necessary directories for remote logging
-echo "Creating remote log directories..."
-mkdir -p $REMOTE_LOG_DIR/"$(hostname)"
-chown -R syslog:syslog $REMOTE_LOG_DIR
-chmod 755 $REMOTE_LOG_DIR
+mkdir -p "$REMOTE_LOG_DIR" /var/spool/rsyslog
+touch "$SYSLOG_FILE"
+chown -R syslog:syslog "$REMOTE_LOG_DIR" /var/spool/rsyslog
+chown syslog:syslog "$SYSLOG_FILE"
+find "$REMOTE_LOG_DIR" -type d -exec chmod 0755 {} +
+find "$REMOTE_LOG_DIR" -type f -exec chmod 0640 {} +
+chmod 0640 "$SYSLOG_FILE"
 
-# Ensure /var/log/syslog exists and is writable by syslog
-if [ ! -f "$SYSLOG_FILE" ]; then
-    echo "Creating /var/log/syslog..."
-    touch $SYSLOG_FILE
-    chown syslog:syslog $SYSLOG_FILE
-    chmod 0640 $SYSLOG_FILE
-else
-    echo "/var/log/syslog already exists. Verifying permissions..."
-    chown syslog:syslog $SYSLOG_FILE
-    chmod 0640 $SYSLOG_FILE
-fi
-
-# Verify permissions and ownership
-find $REMOTE_LOG_DIR -type d -exec chmod 755 {} \;
-find $REMOTE_LOG_DIR -type f -exec chmod 640 {} \;
-
-# Configuration checks
-if [[ -r $CONFIG_FILE ]]; then
-    echo "rsyslog configuration is readable - starting rsyslog."
-elif [[ -e $CONFIG_FILE ]]; then
-    echo "rsyslog configuration found, but it is not readable." >&2
+[[ -r "$CONFIG_FILE" ]] || {
+    printf 'rsyslog configuration is not readable: %s\n' "$CONFIG_FILE" >&2
     exit 1
-else
-    echo "rsyslog configuration not found." >&2
-    exit 1
-fi
+}
 
-# Disable imklog to prevent kernel log errors
 sed -i 's/^module(load="imklog")/#module(load="imklog")/' /etc/rsyslog.conf
+rsyslogd -N1
 
-# Start rsyslog in the foreground
-rsyslogd -n &
-
-echo "Waiting for logs to appear..."
-
-timeout=30
-elapsed=0
-while [ -z "$(ls -A $REMOTE_LOG_DIR/*/*.log 2>/dev/null)" ] && [ $elapsed -lt $timeout ]; do
-  sleep 1
-  elapsed=$((elapsed + 1))
-done
-
-if [ $elapsed -ge $timeout ]; then
-  echo "Timeout waiting for logs. Check rsyslog configuration."
-  exit 1
-fi
-
-exec tail -F /var/log/remote/*/*.log &
-wait
+exec rsyslogd -n

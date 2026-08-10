@@ -1,17 +1,20 @@
-#!/usr/bin/bash
-# docker-entrypoint
+#!/usr/bin/env bash
+set -Eeuo pipefail
 
-#####################################
-# Setup client logger using rsyslog #
-#####################################
+readonly POSTGRES_CONFIG='/etc/postgresql/postgresql.conf'
 
-echo "Starting PostgresSQL with rsyslog"
-echo "Starting rsyslog"
+[[ -r "$POSTGRES_CONFIG" ]] || {
+    printf 'PostgreSQL configuration is not readable: %s\n' "$POSTGRES_CONFIG" >&2
+    exit 1
+}
+
+mkdir -p /var/log/postgresql
+sed -i 's/^module(load="imklog")/#module(load="imklog")/' /etc/rsyslog.conf
+rsyslogd -N1
 rsyslogd
 
-###################################
-# Starting PostgresSQL #
-###################################
+if [[ "${1:-}" == 'postgres' ]]; then
+    shift
+fi
 
-echo "Starting PostgresSQL"
-exec docker-entrypoint.sh postgres -c config_file=/etc/postgresql/postgresql.conf
+exec docker-entrypoint.sh postgres -c "config_file=$POSTGRES_CONFIG" "$@"

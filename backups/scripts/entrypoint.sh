@@ -19,6 +19,14 @@ if [[ -z "${BORG_PASSPHRASE:-}" ]]; then
     exit 1
 fi
 
+if [[ ! "$BACKUP_TZ" =~ ^[[:alnum:]_+-]+(/[[:alnum:]_+-]+)*$ ]] || \
+    [[ ! -f "/usr/share/zoneinfo/$BACKUP_TZ" ]]; then
+    echo "BACKUP_TZ is not an installed IANA timezone: $BACKUP_TZ" >&2
+    exit 2
+fi
+ln -snf -- "/usr/share/zoneinfo/$BACKUP_TZ" /etc/localtime
+printf '%s\n' "$BACKUP_TZ" >/etc/timezone
+
 mkdir -p "$BORG_REPO" /work /var/log/victoria-backups
 
 if [[ "${1:-}" == "backup-now" ]]; then

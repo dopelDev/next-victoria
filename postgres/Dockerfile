@@ -1,24 +1,17 @@
-# Use the official postgres image from his dockerhub account 
-# https://hub.docker.com/_/postgres
-# Use the tag bookworm
-FROM postgres:bookworm
+# Keep the server and pg_dump client on the same supported PostgreSQL patch.
+FROM postgres:18.4-bookworm
 
-# Update the package list and install rsyslog without unnecessary dependencies
 RUN apt-get update && \
     apt-get install -y --no-install-recommends rsyslog && \
-    rm -rf /var/lib/apt/lists/*  # Clean up to reduce image size
+    rm -rf /var/lib/apt/lists/*
 
-# Copy the custom rsyslog configuration into the container
-COPY ./30-postgresql.conf /etc/rsyslog.d/30-postgresql.conf 
+COPY ./30-postgresql.conf /etc/rsyslog.d/30-postgresql.conf
+COPY ./postgresql.conf /etc/postgresql/postgresql.conf
+COPY ./scripts/entrypoint.sh /usr/local/bin/victoria-postgres-entrypoint
+COPY ./scripts/init-nextcloud-role.sh /docker-entrypoint-initdb.d/20-nextcloud-role.sh
 
-# Copy the custom postgresql conf file to /var/lib/postgresql/data/postgresql.conf
-COPY ./postgresql.conf /etc/postgresql/postgresql.conf 
+RUN chmod 0755 \
+    /usr/local/bin/victoria-postgres-entrypoint \
+    /docker-entrypoint-initdb.d/20-nextcloud-role.sh
 
-# Copy scripts to /
-COPY ./scripts/*.sh /
-
-# Change permissions
-RUN chmod +x /entrypoint.sh /init-log.sh
-
-#CMD ["postgres"]
-ENTRYPOINT ["/entrypoint.sh"]
+ENTRYPOINT ["/usr/local/bin/victoria-postgres-entrypoint"]

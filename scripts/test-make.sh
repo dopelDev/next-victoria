@@ -71,6 +71,8 @@ test_make_surface() {
 
     help_output="$(make --no-print-directory -s -C "$REPO_ROOT" help)"
     grep -q 'config-render' <<<"$help_output" || die 'help omits config-render.'
+    grep -q 'preflight' <<<"$help_output" || die 'help omits preflight.'
+    grep -q 'prepare' <<<"$help_output" || die 'help omits prepare.'
     grep -q 'dev-wipe' <<<"$help_output" || die 'help omits dev-wipe.'
     if grep -Eq 'certbot|test-upgrade-path' <<<"$help_output"; then
         die 'help still exposes TLS or abandoned migration targets.'
@@ -78,7 +80,7 @@ test_make_surface() {
 
     PATH="$fake_bin:$PATH" FAKE_DOCKER_LOG="$fake_log" \
         make --no-print-directory -s -C "$REPO_ROOT" config
-    grep -Fxq 'compose config --quiet' "$fake_log" || \
+    grep -Fxq 'compose --env-file .env config --quiet' "$fake_log" || \
         die 'make config did not use secret-safe Compose validation.'
 
     : >"$fake_log"
@@ -90,7 +92,41 @@ test_make_surface() {
     PATH="$fake_bin:$PATH" FAKE_DOCKER_LOG="$fake_log" \
         make --no-print-directory -s -C "$REPO_ROOT" \
         config-render CONFIRM=SHOW-VICTORIA-SECRETS >/dev/null
-    grep -Fxq 'compose config' "$fake_log" || die 'Confirmed config-render did not invoke Compose.'
+    grep -Fxq 'compose --env-file .env config' "$fake_log" || \
+        die 'Confirmed config-render did not invoke Compose.'
+}
+
+test_prepare_dirs() {
+    local fixture="$TEST_ROOT/prepare-fixture"
+    local external="$TEST_ROOT/prepare-external"
+
+    mkdir -p "$fixture/scripts" "$fixture/.git" "$external"
+    cp "$REPO_ROOT/scripts/prepare-dirs.sh" "$fixture/scripts/prepare-dirs.sh"
+    : >"$fixture/docker-compose.yml"
+
+    bash "$fixture/scripts/prepare-dirs.sh" >/dev/null
+    [[ -d "$fixture/nextcloud/volumes/html" ]] || \
+        die 'prepare did not create the Nextcloud HTML bind-mount root.'
+    [[ -d "$fixture/backups/restore/work" ]] || \
+        die 'prepare did not create the host restore workspace.'
+
+    chmod 0555 "$fixture/nextcloud/volumes/html"
+    bash "$fixture/scripts/prepare-dirs.sh" >/dev/null || \
+        die 'prepare rejected a container-managed directory after its ownership mode changed.'
+    chmod 0755 "$fixture/nextcloud/volumes/html"
+
+    if (( $(id -u) != 0 )); then
+        chmod 0555 "$fixture/backups/restore"
+        expect_failure 'prepare with an unwritable host-managed directory' \
+            bash "$fixture/scripts/prepare-dirs.sh"
+        chmod 0755 "$fixture/backups/restore"
+    fi
+
+    find "$fixture/redis/volumes/data" -depth -delete
+    ln -s "$external" "$fixture/redis/volumes/data"
+    expect_failure 'prepare with a container-managed symlink' \
+        bash "$fixture/scripts/prepare-dirs.sh"
+    rm "$fixture/redis/volumes/data"
 }
 
 prepare_wipe_fixture() {
@@ -220,6 +256,7 @@ main() {
     bash -n \
         "$REPO_ROOT/backups/scripts/backup.sh" \
         "$REPO_ROOT/backups/scripts/entrypoint.sh" \
+        "$REPO_ROOT/scripts/prepare-dirs.sh" \
         "$REPO_ROOT/scripts/dev-wipe.sh" \
         "$REPO_ROOT/scripts/restore.sh"
 
@@ -227,6 +264,8 @@ main() {
 
     log 'Testing Make command surface and secret guards'
     test_make_surface
+    log 'Testing host and container directory preparation'
+    test_prepare_dirs
     log 'Testing development wipe guards and fixed allowlist'
     test_wipe_guards_and_allowlist
     log 'Testing restore argument guards'

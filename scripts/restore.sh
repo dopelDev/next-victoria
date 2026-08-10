@@ -12,6 +12,7 @@ readonly NEXTCLOUD_VOLUMES="$REPO_ROOT/nextcloud/volumes"
 readonly LOCK_DIR="$REPO_ROOT/.victoria-operation.lock"
 readonly ARCHIVE_PATTERN='^victoria-[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}-[0-9]{2}-[0-9]{2}[+-][0-9]{4}$'
 readonly IDENTIFIER_PATTERN='^[A-Za-z_][A-Za-z0-9_]*$'
+readonly RESTORE_HEALTH_TIMEOUT=300
 
 declare -a COMPOSE_COMMAND=()
 declare -A SERVICES=()
@@ -52,8 +53,13 @@ cleanup() {
     if (( exit_code != 0 )) && [[ -n "$ARCHIVE" && -d "$ACTIVE_STATE" ]]; then
         printf '[restore] Recovery state was preserved. Inspect it before retrying: %s\n' \
             "$ACTIVE_STATE" >&2
-        printf '[restore] Rollback command: make restore-rollback ARCHIVE=%q CONFIRM=%q\n' \
-            "$ARCHIVE" "ROLLBACK:$ARCHIVE" >&2
+        if [[ "$ACTION" == 'finalize' || "$status" == FINALIZ* ]]; then
+            printf '[restore] Finalize retry: make restore-finalize ARCHIVE=%q CONFIRM=%q\n' \
+                "$ARCHIVE" "FINALIZE:$ARCHIVE" >&2
+        else
+            printf '[restore] Rollback command: make restore-rollback ARCHIVE=%q CONFIRM=%q\n' \
+                "$ARCHIVE" "ROLLBACK:$ARCHIVE" >&2
+        fi
     fi
 
     exit "$exit_code"
@@ -214,12 +220,21 @@ validate_request() {
             load_state
             [[ "$CONFIRM" == "ROLLBACK:$ARCHIVE" ]] || \
                 die "Refusing rollback. Use CONFIRM=ROLLBACK:$ARCHIVE"
+            case "$status" in
+                FINALIZING|FINALIZE_DB_REMOVED|FINALIZE_FILES_REMOVED|FINALIZED)
+                    die "Finalize has crossed its rollback boundary (current: $status); retry finalize instead."
+                    ;;
+            esac
             ;;
         finalize)
             validate_archive
             load_state
             [[ "$CONFIRM" == "FINALIZE:$ARCHIVE" ]] || \
                 die "Refusing finalize. Use CONFIRM=FINALIZE:$ARCHIVE"
+            case "$status" in
+                ACTIVE|FINALIZING|FINALIZE_DB_REMOVED|FINALIZE_FILES_REMOVED|FINALIZED) ;;
+                *) die "Only an active or interrupted finalize can be finalized (current: $status)." ;;
+            esac
             ;;
         *) die 'Usage: restore.sh full|rollback|finalize' ;;
     esac
@@ -229,8 +244,14 @@ wait_for_postgres() {
     local remaining=60
 
     while (( remaining > 0 )); do
-        if compose exec -T postgres sh -ec \
-            'pg_isready --username="${POSTGRES_ADMIN_USER:-$POSTGRES_USER}" --dbname="${POSTGRES_ADMIN_DB:-postgres}"' \
+        if compose exec -T postgres sh -ec '
+            admin_user="${POSTGRES_ADMIN_USER:-$POSTGRES_USER}"
+            admin_db="${POSTGRES_ADMIN_DB:-postgres}"
+            export PGPASSWORD="${POSTGRES_ADMIN_PASSWORD:-$POSTGRES_PASSWORD}"
+            pg_isready --host=127.0.0.1 --username="$admin_user" --dbname="$admin_db" >/dev/null
+            psql --host=127.0.0.1 --username="$admin_user" --dbname="$admin_db" \
+                --set=ON_ERROR_STOP=1 --tuples-only --command="SELECT 1;" >/dev/null
+        ' \
             >/dev/null 2>&1; then
             return 0
         fi
@@ -275,8 +296,9 @@ case "$action" in
     exists)
         name="$1"
         psql --username="$admin_user" --dbname="$admin_db" --no-align --tuples-only \
-            --set=name="$name" \
-            --command="SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'name');"
+            --set=ON_ERROR_STOP=1 --set=name="$name" <<'SQL'
+SELECT EXISTS (SELECT 1 FROM pg_database WHERE datname = :'name');
+SQL
         ;;
     create)
         name="$1"
@@ -287,7 +309,8 @@ case "$action" in
     rename)
         from="$1"
         to="$2"
-        psql --username="$admin_user" --dbname="$admin_db" --set=from="$from" --set=to="$to" <<'SQL'
+        psql --username="$admin_user" --dbname="$admin_db" \
+            --set=ON_ERROR_STOP=1 --set=from="$from" --set=to="$to" <<'SQL'
 SELECT pg_terminate_backend(pid)
 FROM pg_stat_activity
 WHERE datname = :'from' AND pid <> pg_backend_pid();
@@ -299,6 +322,7 @@ SQL
         ;;
     validate)
         psql --username="$admin_user" --dbname="$1" --no-align --tuples-only \
+            --set=ON_ERROR_STOP=1 \
             --command="SELECT to_regclass('public.oc_appconfig') IS NOT NULL AND to_regclass('public.oc_filecache') IS NOT NULL;"
         ;;
     *) printf 'Unknown PostgreSQL control action: %s\n' "$action" >&2; exit 2 ;;
@@ -307,10 +331,23 @@ POSTGRES_CONTROL
 }
 
 database_exists() {
-    [[ "$(postgres_control exists "$1")" == 't' ]]
+    local database_name="$1"
+    local result
+
+    if ! result="$(postgres_control exists "$database_name")"; then
+        die "Could not determine whether PostgreSQL database exists: $database_name"
+    fi
+
+    case "$result" in
+        t) return 0 ;;
+        f) return 1 ;;
+        *) die "Unexpected PostgreSQL existence result for $database_name: $result" ;;
+    esac
 }
 
 restore_database_dump() {
+    local validation_result
+
     postgres_control create "$db_stage" "$db_app"
     compose exec -T postgres bash -c '
         set -Eeuo pipefail
@@ -327,7 +364,10 @@ restore_database_dump() {
             --exit-on-error
     ' restore-db "$db_stage" "$db_app" <"$dump_file"
 
-    [[ "$(postgres_control validate "$db_stage")" == 't' ]] || \
+    if ! validation_result="$(postgres_control validate "$db_stage")"; then
+        die 'Could not validate the staged Nextcloud database.'
+    fi
+    [[ "$validation_result" == 't' ]] || \
         die 'The staged database is missing required Nextcloud tables.'
 }
 
@@ -407,8 +447,11 @@ extract_archive() {
             borg extract --stdout "$archive_ref" "${dumps[0]}" > /restore-work/postgres.dump
             pg_restore --list /restore-work/postgres.dump >/dev/null
             cd /restore-html
-            borg extract --numeric-owner --strip-components 2 "$archive_ref" source/nextcloud
+            borg extract --numeric-ids --strip-components 2 "$archive_ref" source/nextcloud
             test -f config/config.php -a -f occ -a -f version.php
+            test -d /source/nextcloud -a ! -L /source/nextcloud
+            chown --reference=/source/nextcloud /restore-html
+            chmod --reference=/source/nextcloud /restore-html
             chown "$RESTORE_HOST_UID:$RESTORE_HOST_GID" \
                 /restore-work/archive-list.txt /restore-work/postgres.dump
             chmod 0600 /restore-work/archive-list.txt /restore-work/postgres.dump
@@ -435,7 +478,8 @@ start_support_services() {
     for service in nextcloud-cron nginx backups; do
         service_exists "$service" && services_to_start+=("$service")
     done
-    (( ${#services_to_start[@]} == 0 )) || compose up -d "${services_to_start[@]}"
+    (( ${#services_to_start[@]} == 0 )) || \
+        compose up -d --wait --wait-timeout "$RESTORE_HEALTH_TIMEOUT" "${services_to_start[@]}"
 }
 
 flush_redis() {
@@ -458,8 +502,10 @@ verify_nextcloud() {
 
     compose up -d nextcloud
     while (( remaining > 0 )); do
-        if compose exec -T -u www-data nextcloud php -r \
-            'exit(is_file("/var/www/html/occ") ? 0 : 1);' >/dev/null 2>&1; then
+        if compose exec -T nextcloud sh -ec '
+            status="$(curl --fail --silent --show-error http://127.0.0.1/status.php)"
+            printf "%s" "$status" | grep -q '"'"'"installed"[[:space:]]*:[[:space:]]*true'"'"'
+        ' >/dev/null 2>&1; then
             ready=1
             break
         fi
@@ -473,6 +519,23 @@ verify_nextcloud() {
     compose exec -T -u www-data nextcloud php occ maintenance:data-fingerprint
     compose exec -T -u www-data nextcloud php occ maintenance:mode --off
     compose exec -T -u www-data nextcloud php occ status
+
+    remaining=60
+    ready=0
+    while (( remaining > 0 )); do
+        if compose exec -T nextcloud sh -ec '
+            status="$(curl --fail --silent --show-error http://127.0.0.1/status.php)"
+            printf "%s" "$status" | grep -Eq "\"installed\"[[:space:]]*:[[:space:]]*true"
+            printf "%s" "$status" | grep -Eq "\"maintenance\"[[:space:]]*:[[:space:]]*false"
+            printf "%s" "$status" | grep -Eq "\"needsDbUpgrade\"[[:space:]]*:[[:space:]]*false"
+        ' >/dev/null 2>&1; then
+            ready=1
+            break
+        fi
+        remaining=$((remaining - 1))
+        sleep 2
+    done
+    (( ready == 1 )) || die 'Nextcloud did not reach a fully operational state.'
 }
 
 remove_html_tree() {
@@ -593,15 +656,25 @@ run_rollback() {
 }
 
 run_finalize() {
-    [[ "$status" == 'ACTIVE' ]] || die "Only an ACTIVE restore can be finalized (current: $status)."
     discover_services
     compose up -d postgres
     wait_for_postgres
 
-    database_exists "$db_old" && postgres_control drop "$db_old"
-    remove_html_tree "$html_old"
-    remove_work_dir
-    state_status FINALIZED
+    if [[ "$status" == 'ACTIVE' ]]; then
+        state_status FINALIZING
+    fi
+    if [[ "$status" == 'FINALIZING' ]]; then
+        database_exists "$db_old" && postgres_control drop "$db_old"
+        state_status FINALIZE_DB_REMOVED
+    fi
+    if [[ "$status" == 'FINALIZE_DB_REMOVED' ]]; then
+        remove_html_tree "$html_old"
+        state_status FINALIZE_FILES_REMOVED
+    fi
+    if [[ "$status" == 'FINALIZE_FILES_REMOVED' ]]; then
+        remove_work_dir
+        state_status FINALIZED
+    fi
     remove_active_state
     log "Restore finalized for $ARCHIVE; Borg archives and exports were preserved."
 }

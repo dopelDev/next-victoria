@@ -32,3 +32,6 @@ set_string default_locale "${NEXTCLOUD_DEFAULT_LOCALE:-es_PE}"
 set_string default_phone_region "${NEXTCLOUD_DEFAULT_PHONE_REGION:-PE}"
 set_string default_timezone "${NEXTCLOUD_DEFAULT_TIMEZONE:-America/Lima}"
 set_integer maintenance_window_start "${NEXTCLOUD_MAINTENANCE_WINDOW_START:-7}"
+
+# The separate nextcloud-cron service executes /cron.sh every five minutes.
+occ background:cron >/dev/null

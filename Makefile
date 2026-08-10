@@ -8,8 +8,9 @@ BACKUP_SERVICE ?= backups
 NEXTCLOUD_SERVICE ?= nextcloud
 POSTGRES_SERVICE ?= postgres
 EXPORT_DIR ?= backups/exports
+PREFLIGHT_FLAGS ?=
 
-.PHONY: help config config-render pull build build-refresh up down ps logs versions \
+.PHONY: help config config-render preflight prepare pull build build-refresh up down ps logs versions \
 	backup backup-db borg-list restore-full restore-rollback restore-finalize \
 	dev-wipe nginx-reload nextcloud-config-check test-make test-project \
 	test-project-keep
@@ -19,6 +20,8 @@ help: ## Show this help
 		'Victoria commands:' \
 		'  make config                         Validate Compose without printing secrets' \
 		'  make config-render CONFIRM=SHOW-VICTORIA-SECRETS' \
+		'  make preflight                      Validate deployment inputs and version pins' \
+		'  make prepare                        Create and validate host data directories' \
 		'  make pull                           Pull referenced images' \
 		'  make build                          Build local images using the cache' \
 		'  make build-refresh                  Refresh base images and rebuild' \
@@ -41,7 +44,7 @@ help: ## Show this help
 		'  make test-project-keep              Run E2E tests and keep temp workspace'
 
 config:
-	$(COMPOSE) config --quiet
+	$(COMPOSE) --env-file .env config --quiet
 
 config-render: export CONFIRM := $(CONFIRM)
 config-render:
@@ -50,7 +53,13 @@ config-render:
 		exit 1; \
 	}
 	@printf '%s\n' 'WARNING: resolved Compose output can contain secrets.' >&2
-	$(COMPOSE) config
+	$(COMPOSE) --env-file .env config
+
+preflight:
+	bash scripts/preflight.sh --env-file .env $(PREFLIGHT_FLAGS)
+
+prepare:
+	bash scripts/prepare-dirs.sh
 
 pull:
 	$(COMPOSE) pull
@@ -61,7 +70,7 @@ build:
 build-refresh:
 	$(COMPOSE) build --pull
 
-up:
+up: prepare
 	$(COMPOSE) up -d --remove-orphans
 
 down:
@@ -74,11 +83,7 @@ logs:
 	$(COMPOSE) logs -f
 
 versions:
-	$(COMPOSE) images
-	$(COMPOSE) exec -T $(NEXTCLOUD_SERVICE) php occ status
-	$(COMPOSE) exec -T $(POSTGRES_SERVICE) postgres --version
-	$(COMPOSE) exec -T redis redis-server --version
-	$(COMPOSE) exec -T nginx nginx -v
+	bash scripts/preflight.sh --env-file .env --versions
 
 backup:
 	$(COMPOSE) run --rm $(BACKUP_SERVICE) backup-now
@@ -100,6 +105,7 @@ backup-db:
 borg-list:
 	$(COMPOSE) run --rm --no-deps $(BACKUP_SERVICE) borg-list
 
+restore-full restore-rollback restore-finalize: prepare
 restore-full restore-rollback restore-finalize: export ARCHIVE := $(ARCHIVE)
 restore-full restore-rollback restore-finalize: export CONFIRM := $(CONFIRM)
 restore-full restore-rollback restore-finalize: export COMPOSE := $(COMPOSE)
