@@ -2,7 +2,7 @@
 set -eu
 
 export NEXTCLOUD_HOSTNAME="${NEXTCLOUD_HOSTNAME:-_}"
-export NGINX_HSTS_MAX_AGE="${NGINX_HSTS_MAX_AGE:-0}"
+export NGINX_HSTS_MAX_AGE="${NGINX_HSTS_MAX_AGE:-15552000}"
 
 template="/etc/nginx/victoria-templates/http.conf.template"
 
@@ -15,7 +15,6 @@ if [ "${NGINX_ENABLE_HTTPS:-false}" = "true" ]; then
     template="/etc/nginx/victoria-templates/https.conf.template"
 fi
 
-# shellcheck disable=SC2016 # envsubst requires literal variable names.
 envsubst '${NEXTCLOUD_HOSTNAME} ${NGINX_HSTS_MAX_AGE}' \
     < "${template}" \
     > /etc/nginx/nginx.conf

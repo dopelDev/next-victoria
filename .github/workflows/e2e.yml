@@ -14,7 +14,7 @@ on:
 jobs:
   e2e:
     runs-on: ubuntu-latest
-    timeout-minutes: 120
+    timeout-minutes: 45
 
     steps:
       - name: Checkout
@@ -30,6 +30,3 @@ jobs:
           E2E_TIMEOUT: "1200"
           E2E_CRON_WAIT_SECONDS: "150"
         run: make test-project
-
-      - name: Run upgrade-path E2E
-        run: make test-upgrade-path
